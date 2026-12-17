@@ -100,9 +100,28 @@ else
         mkdir -p /etc/postgresql
         cp -a "${PGBASE}/etc/${PG_VERSION}" /etc/postgresql/
     elif [ ! -d "/etc/postgresql/${PG_VERSION}/main" ]; then
-        log "ОШИБКА: данные PostgreSQL ${PGDATA} есть, а конфиг отсутствует"
-        log "(в томе нет ${PGBASE}/etc). Удалите том ${PG_VERSION} или восстановите /etc/postgresql вручную."
-        exit 1
+        # данные есть, сохранённого конфига нет (конфиг остался в ФС прежнего
+        # контейнера). pg_createcluster умеет перенастроить существующий кластер,
+        # но требует, чтобы postgresql.conf/pg_hba.conf/pg_ident.conf лежали в
+        # каталоге данных (опции --force в postgresql-common нет!). Генерируем
+        # эти файлы временным кластером и возвращаем их в каталог данных.
+        log "Конфиг кластера PostgreSQL отсутствует — пересоздаю (данные сохраняются)"
+        rm -rf "/etc/postgresql/${PG_VERSION}"
+        mkdir -p /etc/postgresql
+        TMPDATADIR="/tmp/pg-regen-${PG_VERSION}"
+        rm -rf "${TMPDATADIR}" "/etc/postgresql/${PG_VERSION}/regen"
+        pg_createcluster "${PG_VERSION}" regen --datadir="${TMPDATADIR}" --port=5432 -- \
+            --encoding=UTF8 --locale=C.UTF-8 \
+            --auth-host=scram-sha-256 --auth-local=peer
+        for f in postgresql.conf pg_hba.conf pg_ident.conf; do
+            cp -a "/etc/postgresql/${PG_VERSION}/regen/${f}" "${PGDATA}/${f}"
+        done
+        rm -rf "${TMPDATADIR}" "/etc/postgresql/${PG_VERSION}/regen"
+        pg_createcluster "${PG_VERSION}" main -- \
+            --encoding=UTF8 --locale=C.UTF-8 \
+            --auth-host=scram-sha-256 --auth-local=peer
+        mkdir -p "${PGBASE}/etc"
+        cp -a "/etc/postgresql/${PG_VERSION}" "${PGBASE}/etc/${PG_VERSION}"
     fi
 fi
 # каталог для unix-сокета и статистики (в контейнере без systemd его нет)
