@@ -1,0 +1,16 @@
+# Не отправляем в контекст сборки то, что не нужно образу
+.git
+.gitignore
+wheels
+docs
+tests
+packaging
+*.md
+.env
+.env.example
+download-repo.ps1
+tree.json
+repo.zip
+aptly.test
+__pycache__
+*.pyc

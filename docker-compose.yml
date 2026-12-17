@@ -1,0 +1,40 @@
+# Repo Manager в Docker — запуск одной командой:  docker compose up -d --build
+#
+# Переменные берите из docker/.env.example: скопируйте его в .env рядом с этим
+# файлом и отредактируйте (как минимум POSTGRES_PASSWORD и API_ALLOW).
+
+services:
+  repo-manager:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile
+    image: repo-manager:1.2.29
+    container_name: repo-manager
+    init: true
+    ports:
+      # Если на хосте занят 80 порт — поменяйте левую часть, например "8080:80"
+      - "80:80"
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-repoman}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-changeme}
+      POSTGRES_DB: ${POSTGRES_DB:-repo_manager}
+      # Кто может открывать интерфейс и /api/ (через запятую).
+      # По умолчанию: localhost и docker-сеть. Укажите свою подсеть!
+      API_ALLOW: ${API_ALLOW:-127.0.0.1,172.16.0.0/12}
+      TZ: ${TZ:-Etc/UTC}
+      # POSTGRES_HOST внутри контейнера всегда локальный; если нужна внешняя БД —
+      # раскомментируйте:
+      # POSTGRES_HOST: ${POSTGRES_HOST:-127.0.0.1}
+      # PORT: 8000
+    volumes:
+      # Зеркала, публикации, кэш, логи, настройки (один том — важно для hardlink-публикации aptly)
+      - repo-manager-data:/var/lib/repo-manager
+      # Данные PostgreSQL
+      - repo-manager-pg:/var/lib/postgresql
+    restart: unless-stopped
+    # время на корректную остановку PostgreSQL
+    stop_grace_period: 60s
+
+volumes:
+  repo-manager-data:
+  repo-manager-pg:

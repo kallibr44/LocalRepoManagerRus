@@ -1,4 +1,5 @@
 import logging
+import os
 import shutil
 import asyncio
 from contextlib import asynccontextmanager
@@ -85,6 +86,9 @@ async def lifespan(app: FastAPI):
 BASE_DIR = Path(__file__).resolve().parent
 APP_VERSION = (BASE_DIR.parent / "VERSION").read_text().strip() if (BASE_DIR.parent / "VERSION").exists() else "0"
 
+# Docker-сборка: обновление из интерфейса отключено (обновление = новый образ).
+DOCKER_MODE = os.environ.get("RM_DOCKER", "") == "1"
+
 app = FastAPI(
     title="Repo Manager",
     description="Менеджер зеркалируемых репозиториев deb и rpm + публикация локальных пакетов",
@@ -121,6 +125,7 @@ async def index(request: Request, db: AsyncSession = Depends(get_db)):
             "mirrors": mirrors_list,
             "local_repos": repos_list,
             "version": APP_VERSION,
+            "hide_update": DOCKER_MODE,
         },
     )
 
@@ -146,7 +151,7 @@ async def mirror_page(mirror_id: int, request: Request, db: AsyncSession = Depen
     return templates.TemplateResponse(
         request,
         "mirror.html",
-        {"mirror": mirror, "logs": logs.scalars().all(), "client_snippet": client_snippet, "version": APP_VERSION},
+        {"mirror": mirror, "logs": logs.scalars().all(), "client_snippet": client_snippet, "version": APP_VERSION, "hide_update": DOCKER_MODE},
     )
 
 

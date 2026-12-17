@@ -23,7 +23,9 @@
     <button class="menu-sub" type="button" onclick="openSettings('proxyModal')">Прокси</button>
     <button class="menu-sub" type="button" onclick="openSettings('diskModal')">Место</button>
     <button class="menu-sub" type="button" onclick="openSettings('cacheModal')">Очистка кэша</button>
+{% if not hide_update %}
     <button class="menu-sub" type="button" onclick="openSettings('updateModal')">Обновление</button>
+{% endif %}
     <div class="menu-label">Очистка</div>
     <button class="menu-sub text-danger" type="button" onclick="cleanupOrphans()">Убрать каталоги без зеркал…</button>
     <button class="menu-sub" type="button" onclick="cleanupAptly()">Почистить пул…</button>
