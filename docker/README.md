@@ -38,7 +38,7 @@ curl -s http://127.0.0.1:8000/health
 ## Без compose (чистый docker)
 
 ```bash
-docker build -f docker/Dockerfile -t repo-manager:1.2.29 .
+docker build -f docker/Dockerfile -t repo-manager:1.2.30 .
 
 docker run -d --name repo-manager \
   --restart unless-stopped \
@@ -48,7 +48,7 @@ docker run -d --name repo-manager \
   -e TZ='Europe/Moscow' \
   -v repo-manager-data:/var/lib/repo-manager \
   -v repo-manager-pg:/var/lib/postgresql \
-  repo-manager:1.2.29
+  repo-manager:1.2.30
 ```
 
 ## Переменные окружения

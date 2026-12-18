@@ -14,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, text
 
 from app.config import settings
+from app.guards import apt_line_components
 from app.services.proxy import load_proxy, save_proxy, redact_proxy_url, load_min_free_gb, save_min_free_gb, load_max_sync, save_max_sync, load_retry, save_retry
 from app.database import init_db, get_db, AsyncSessionLocal, engine
 from app.models import Mirror, LocalRepo, SyncLog, SyncStatus, CacheRepo
@@ -147,7 +148,7 @@ async def mirror_page(mirror_id: int, request: Request, db: AsyncSession = Depen
             f"gpgcheck=0\nenabled=1\n"
         )
     else:
-        client_snippet = f"deb http://{host}/repo/deb/{mirror.name} {mirror.distribution or 'stable'} {mirror.components or 'main'}\n"
+        client_snippet = f"deb http://{host}/repo/deb/{mirror.name} {mirror.distribution or 'stable'} {apt_line_components(mirror.components)}\n"
     return templates.TemplateResponse(
         request,
         "mirror.html",

@@ -51,8 +51,9 @@ def drop_stale_repodata(repo: Path, cmdlines: list[str] | None = None) -> str | 
 
 
 async def run_cmd(cmd: list[str], cwd: Optional[str] = None) -> Tuple[int, str, str]:
-    from app.services.procs import track, untrack, note
+    from app.services.procs import track, untrack
     from app.services.proxy import proxy_env
+    from app.services.stream import drain
     env = proxy_env()
     env["PYTHONUNBUFFERED"] = "1"
     if cmd and cmd[0] != "stdbuf" and Path("/usr/bin/stdbuf").is_file():
@@ -69,13 +70,7 @@ async def run_cmd(cmd: list[str], cwd: Optional[str] = None) -> Tuple[int, str, 
     chunks = []
     try:
         assert process.stdout is not None
-        while True:
-            line = await process.stdout.readline()
-            if not line:
-                break
-            text = line.decode(errors="replace")
-            chunks.append(text)
-            note(text)
+        await drain(process, chunks)
         code = await process.wait()
         output = "".join(chunks)
         return code, output, ""

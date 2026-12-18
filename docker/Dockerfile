@@ -2,7 +2,7 @@
 # Repo Manager — веб-менеджер зеркал deb/rpm в одном контейнере на Ubuntu 24.04.
 # Состав: nginx (порт 80) + приложение FastAPI (127.0.0.1:8000) + PostgreSQL 16 + aptly.
 #
-# Сборка:  docker build -f docker/Dockerfile -t repo-manager:1.2.29 .
+# Сборка:  docker build -f docker/Dockerfile -t repo-manager:1.2.30 .
 # Запуск:  docker compose up -d   (или см. docker/README.md)
 
 FROM ubuntu:24.04

@@ -16,7 +16,7 @@ from app.models import Mirror, SyncLog, SyncStatus
 from app.schemas import SyncRequest, SyncLogOut
 from app.services.deb import deb_service
 from app.services.rpm import rpm_service
-from app.services.procs import set_mirror, get_process, get_progress, mark_stopped
+from app.services.procs import set_mirror, get_process, get_progress, mark_stopped, sample_bytes
 from app.services.filelog import mirror_logger
 from app.services.proxy import sync_blocked, load_max_sync, load_retry
 
@@ -31,6 +31,9 @@ _active: set[int] = set()
 _deb_holder: int | None = None
 _queue_lock = asyncio.Lock()
 _finish_lock = asyncio.Lock()
+# объём на старте sync и оценка источника: от них скорость и процент
+_sync_base: dict[int, dict] = {}
+_totals: dict[int, dict] = {}
 
 
 def should_queue(count: int, limit: int, mirror_type: str, deb_held: bool, queued_deb: bool, force: bool) -> bool:
@@ -196,7 +199,18 @@ async def _run_sync(mirror_id: int):
         _active.discard(mirror_id)
         if _deb_holder == mirror_id:
             _deb_holder = None
+        _sync_base.pop(mirror_id, None)
         asyncio.create_task(_pump())
+
+
+def _prime_progress(mirror_id: int, mirror_type: str, root: Path | None):
+    """Снимок объёма в начале sync: от него считаем скачанные байты и скорость."""
+    if mirror_type == "deb":
+        pool = settings.STORAGE_ROOT / "aptly" / "pool"
+        _start_walk("aptly-pool", _remember_du, "aptly-pool", pool)
+    elif root is not None:
+        key = f"{root}|.rpm"
+        _start_walk(key, _remember_names, key, root, ".rpm")
 
 
 async def _run_sync_body(mirror_id: int):
@@ -229,6 +243,8 @@ async def _run_sync_body(mirror_id: int):
     success = False
     message = ""
     set_mirror(mirror_id)
+    _sync_base[mirror_id] = {"bytes": None}
+    _prime_progress(mirror_id, mirror_type, Path(local_path) if mirror_type != "deb" else None)
     flog = mirror_logger(mirror_name)
     flog.info("sync started")
     flag = {"done": False}
@@ -370,6 +386,7 @@ async def _deb_space_block(mirror_id: int) -> str:
         return ""
     if estimate.get("error") or not estimate.get("bytes"):
         return ""
+    _totals[mirror_id] = {"packages": estimate.get("packages"), "bytes": estimate.get("bytes")}
     need = bytes_still_needed(estimate.get("bytes"), already)
     settings.STORAGE_ROOT.mkdir(parents=True, exist_ok=True)
     free = shutil.disk_usage(settings.STORAGE_ROOT).free
@@ -553,6 +570,8 @@ async def sync_progress(mirror_id: int, db: AsyncSession = Depends(get_db)):
             "mirror_id": mirror_id,
             "status": mirror.status,
             "percent": None,
+            "speed_bps": None,
+            "downloaded_bytes": None,
             "line": "",
             "files": 0,
             "size_bytes": mirror.size_bytes or 0,
@@ -593,6 +612,11 @@ def _progress_body(mirror, item: dict):
         if cached and cached[2]:
             pool_bytes = cached[2]
     files = shown_package_count(disk, noted)
+    downloaded = _downloaded_bytes(mirror, disk, pool_bytes)
+    speed = sample_bytes(mirror.id, downloaded)
+    percent = item.get("percent")
+    if percent is None:
+        percent = _fallback_percent(mirror, noted, downloaded)
     position = None
     if mirror.status == "queued":
         try:
@@ -602,7 +626,9 @@ def _progress_body(mirror, item: dict):
     return {
         "mirror_id": mirror.id,
         "status": mirror.status,
-        "percent": item.get("percent"),
+        "percent": percent,
+        "speed_bps": speed,
+        "downloaded_bytes": downloaded,
         "line": item.get("line") or "",
         "files": files,
         "size_bytes": size,
@@ -612,6 +638,41 @@ def _progress_body(mirror, item: dict):
         "last_error": mirror.last_error or "",
         "last_sync": mirror.last_sync.strftime("%d.%m %H:%M") if mirror.last_sync else "",
     }
+
+
+def _downloaded_bytes(mirror, disk: int | None, pool_bytes: int | None) -> int | None:
+    """Сколько байт легло на диск с начала sync: DEB смотрит в общий пул aptly, RPM в свой каталог."""
+    base = _sync_base.get(mirror.id)
+    if base is None:
+        return None
+    current = pool_bytes if mirror.type == "deb" else disk
+    if not current:
+        return None
+    current = int(current)
+    if base.get("bytes") is None:
+        base["bytes"] = current
+    return max(0, current - int(base["bytes"]))
+
+
+def _fallback_percent(mirror, logged: int, downloaded: int | None) -> int | None:
+    """Когда инструмент не печатает процент: DEB — по пакетам и байтам, RPM — по байтам."""
+    total = _totals.get(mirror.id) or {}
+    guesses = []
+    if mirror.type == "deb":
+        packages = int(total.get("packages") or 0)
+        if packages > 0 and logged > 0:
+            guesses.append(logged * 100 / packages)
+        already = int(getattr(mirror, "size_bytes", 0) or 0)
+        need = int(total.get("bytes") or 0) - already
+        if need > 0 and downloaded is not None and downloaded > 0:
+            guesses.append(downloaded * 100 / need)
+    else:
+        need = int(total.get("bytes") or 0)
+        if need > 0 and downloaded is not None:
+            guesses.append(downloaded * 100 / need)
+    if not guesses:
+        return None
+    return max(0, min(99, int(max(guesses))))
 
 
 @router.get("/{mirror_id}/logs", response_model=list[SyncLogOut])
