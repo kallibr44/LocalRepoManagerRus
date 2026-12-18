@@ -5,7 +5,11 @@ from types import SimpleNamespace
 from unittest import mock
 
 from app.guards import (
+    COMP_MIRROR_SEP,
+    _safe_name_part,
     apt_line_components,
+    base_app_name,
+    component_mirror_plan,
     components_error,
     deb_index_names,
     mirror_field_error,
@@ -90,6 +94,95 @@ class ComponentTests(unittest.TestCase):
         check = ns["_new_component_error"]
         self.assertTrue(check("ERROR: unable to switch: components differ"))
         self.assertFalse(check("ERROR: database locked"))
+
+    def test_release_components(self):
+        ns = _load_functions(
+            "app/services/deb.py",
+            {"_release_components"},
+            {"parse_components": parse_components, "Path": Path},
+        )
+        check = ns["_release_components"]
+        self.assertIsNone(check(ROOT / "нет-такого-файла"))
+        tmp = ROOT / "tests" / ".tmp-release-test"
+        tmp.mkdir(exist_ok=True)
+        path = tmp / "Release"
+        try:
+            path.write_text("Origin: T\nSuite: stable\nComponents: main universe\n", encoding="utf-8")
+            self.assertEqual(check(path), ["main", "universe"])
+            path.write_text("Origin: T\n", encoding="utf-8")
+            self.assertIsNone(check(path))
+        finally:
+            path.unlink(missing_ok=True)
+            tmp.rmdir()
+
+
+class ComponentMirrorPlanTests(unittest.TestCase):
+    def test_separator(self):
+        self.assertEqual(COMP_MIRROR_SEP, "--")
+
+    def test_single_component(self):
+        # одна компонента — зеркало с именем приложения (обратная совместимость)
+        self.assertEqual(component_mirror_plan("ubuntu26", "main"), [("ubuntu26", "main")])
+        self.assertEqual(component_mirror_plan("ubuntu26", " main "), [("ubuntu26", "main")])
+
+    def test_empty_components_defaults_to_main(self):
+        self.assertEqual(component_mirror_plan("ubuntu26", ""), [("ubuntu26", "main")])
+        self.assertEqual(component_mirror_plan("ubuntu26", None), [("ubuntu26", "main")])
+
+    def test_multiple_components_order_kept(self):
+        # порядок сохраняется: aptly сопоставляет снимки с компонентами позиционно
+        plan = component_mirror_plan("ubuntu26", "universe,main,restricted,multiverse")
+        self.assertEqual(plan, [
+            ("ubuntu26--universe", "universe"),
+            ("ubuntu26--main", "main"),
+            ("ubuntu26--restricted", "restricted"),
+            ("ubuntu26--multiverse", "multiverse"),
+        ])
+
+    def test_component_with_slash_is_sanitized(self):
+        plan = component_mirror_plan("deb12", "updates/main,main")
+        self.assertEqual(plan, [
+            ("deb12--updates_main", "updates/main"),
+            ("deb12--main", "main"),
+        ])
+
+    def test_duplicates_removed(self):
+        self.assertEqual(component_mirror_plan("x", "main,main"), [("x", "main")])
+        self.assertEqual(
+            component_mirror_plan("x", "main, universe, main"),
+            [("x--main", "main"), ("x--universe", "universe")],
+        )
+
+    def test_safe_name_part(self):
+        self.assertEqual(_safe_name_part("updates/main"), "updates_main")
+        self.assertEqual(_safe_name_part("a b"), "a_b")
+        self.assertEqual(_safe_name_part("main.stable-1"), "main.stable-1")
+        self.assertEqual(_safe_name_part("main+contrib"), "main_contrib")
+        self.assertEqual(_safe_name_part(None), "")
+        self.assertEqual(_safe_name_part(""), "")
+
+    def test_base_app_name(self):
+        self.assertEqual(base_app_name("ubuntu26--main"), "ubuntu26")
+        self.assertEqual(base_app_name("ubuntu26--updates_main"), "ubuntu26")
+        self.assertEqual(base_app_name("ubuntu26"), "ubuntu26")
+        # имя приложения с '--' внутри: берётся последнее вхождение разделителя
+        self.assertEqual(base_app_name("my--app--main"), "my--app")
+        self.assertEqual(base_app_name(""), "")
+        self.assertEqual(base_app_name(None), "")
+
+    def test_plan_roundtrip_base_name(self):
+        for name in ("ubuntu26", "deb12", "my--app"):
+            plan = component_mirror_plan(name, "main,universe")
+            for mirror_name, _comp in plan:
+                self.assertEqual(base_app_name(mirror_name), name)
+
+    def test_mirror_drop_ok_requires_all(self):
+        drop = _load_functions("app/services/deb.py", {"mirror_drop_ok"})["mirror_drop_ok"]
+        self.assertTrue(drop(["mirror: 0 removed", "mirror: 0 removed"]))
+        self.assertTrue(drop(["mirror: 0 removed", "mirror: 1 ERROR: mirror with name X not found"]))
+        self.assertFalse(drop(["mirror: 0 removed", "mirror: 1 ERROR: database locked"]))
+        self.assertFalse(drop([]))
+        self.assertFalse(drop(["snapshot x: 0"]))
 
 
 class _FakeStdout:

@@ -14,7 +14,7 @@ from app.database import get_db
 from app.models import Mirror, SyncStatus, SyncLog, SyncLog
 from app.schemas import MirrorCreate, MirrorUpdate, MirrorOut
 from app.config import settings
-from app.guards import apt_line_components, inside, mirror_field_error, name_error, normalize_components
+from app.guards import apt_line_components, component_mirror_plan, inside, mirror_field_error, name_error, normalize_components
 from app.services.deb import deb_service
 from app.services.rpm import rpm_service
 
@@ -283,6 +283,7 @@ async def bulk_delete(payload: dict, db: AsyncSession = Depends(get_db)):
             "id": mirror.id,
             "name": mirror.name,
             "distribution": mirror.distribution or "stable",
+            "components": mirror.components or "main",
             "local_path": mirror.local_path,
         })
     await db.commit()
@@ -296,7 +297,7 @@ async def bulk_delete(payload: dict, db: AsyncSession = Depends(get_db)):
             set_mirror(item["id"])
             note("удаление " + item["name"])
             try:
-                ok, msg = await deb_service.drop_mirror(item["name"], item["distribution"], cleanup=False)
+                ok, msg = await deb_service.drop_mirror(item["name"], item["distribution"], cleanup=False, components=item["components"])
                 if not ok:
                     raise RuntimeError((msg or "aptly не удалил зеркало")[:500])
                 _safe_rmtree(settings.STORAGE_ROOT / "public" / item["name"], settings.STORAGE_ROOT / "public")
@@ -516,11 +517,26 @@ async def mirror_contents(
         raise HTTPException(status_code=404, detail="Зеркало не найдено")
 
     if mirror.type == "deb":
-        code, out, err = await deb_service.run_check([
-            deb_service.aptly, "mirror", "show", "-with-packages", mirror.name
-        ])
-        if code != 0:
-            busy = "database" in (err or out).lower() or "lock" in (err or out).lower() or "open database" in (err or out).lower()
+        # мультимонпонентное зеркало = несколько aptly-зеркал: опрашиваем все и объединяем
+        targets = [mirror_name for mirror_name, _comp in component_mirror_plan(mirror.name, mirror.components)]
+        names = []
+        error = ""
+        for target in targets:
+            code, out, err = await deb_service.run_check([
+                deb_service.aptly, "mirror", "show", "-with-packages", target
+            ])
+            if code != 0:
+                text = err or out
+                busy = "database" in text.lower() or "lock" in text.lower() or "open database" in text.lower()
+                error = "база занята синхронизацией" if busy else text[:300]
+                continue
+            for line in out.splitlines():
+                line = line.strip()
+                if " " in line or "_" not in line:
+                    continue
+                if _package_arch_ok(line, mirror.architectures):
+                    names.append(line)
+        if error and not names:
             return {
                 "mirror_id": mirror_id,
                 "path": "aptly",
@@ -529,15 +545,8 @@ async def mirror_contents(
                 "limit": limit,
                 "size_bytes": 0,
                 "packages": [],
-                "error": "база занята синхронизацией" if busy else (err or out)[:300],
+                "error": error,
             }
-        names = []
-        for line in out.splitlines():
-            line = line.strip()
-            if " " in line or "_" not in line:
-                continue
-            if _package_arch_ok(line, mirror.architectures):
-                names.append(line)
         if q:
             names = [n for n in names if q.lower() in n.lower()]
         page = names[offset:offset + limit]
@@ -630,6 +639,7 @@ async def delete_mirror(
         mirror_id = mirror.id
         mirror_name = mirror.name
         distribution = mirror.distribution or "stable"
+        components = mirror.components or "main"
         local_path = mirror.local_path
 
         async def worker(job):
@@ -637,7 +647,7 @@ async def delete_mirror(
             set_mirror(mirror_id)
             note("удаление файлов")
             try:
-                ok, msg = await deb_service.drop_mirror(mirror_name, distribution, cleanup=False)
+                ok, msg = await deb_service.drop_mirror(mirror_name, distribution, cleanup=False, components=components)
                 if not ok:
                     raise RuntimeError((msg or "aptly не удалил зеркало")[:500])
                 _safe_rmtree(settings.STORAGE_ROOT / "public" / mirror_name, settings.STORAGE_ROOT / "public")

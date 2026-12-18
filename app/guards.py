@@ -125,6 +125,40 @@ def apt_line_components(value: str | None) -> str:
     return " ".join(parse_components(value) or ["main"])
 
 
+# Разделитель между именем приложения и компонентой в имени aptly-зеркала.
+# Одно зеркало aptly со всеми компонентами сливает их в первую (ограничение aptly),
+# поэтому мультимонпонентное зеркало = несколько aptly-зеркал по имени вида name--comp.
+COMP_MIRROR_SEP = "--"
+
+
+def _safe_name_part(value: str | None) -> str:
+    """Компонента как часть имени aptly-зеркала: только допустимые в имени символы."""
+    return re.sub(r"[^A-Za-z0-9._-]", "_", value or "")
+
+
+def component_mirror_plan(name: str, components: str | None) -> list[tuple[str, str]]:
+    """План имён aptly-зеркал: [(mirror_name, component)].
+
+    Одна компонента — зеркало с именем приложения (обратная совместимость).
+    Несколько — name--comp; порядок компонентов сохраняется: при публикации
+    aptly сопоставляет снимки с компонентами позиционно (i-й снимок — i-я компонента).
+    """
+    comps = parse_components(components) or ["main"]
+    if len(comps) == 1:
+        return [(name, comps[0])]
+    return [(f"{name}{COMP_MIRROR_SEP}{_safe_name_part(comp)}", comp) for comp in comps]
+
+
+def base_app_name(aptly_mirror_name: str | None) -> str:
+    """Имя приложения по имени aptly-зеркала: 'ubuntu26--main' -> 'ubuntu26'.
+
+    Имя без разделителя — само себе имя приложения. Берётся последнее вхождение
+    разделителя: имена приложений с '--' внутри остаются целыми."""
+    text = aptly_mirror_name or ""
+    head, sep, _tail = text.rpartition(COMP_MIRROR_SEP)
+    return head if sep and head else text
+
+
 def mirror_field_error(payload: dict) -> str | None:
     if "source_url" in payload:
         err = url_error(str(payload.get("source_url") or ""))

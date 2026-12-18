@@ -234,6 +234,7 @@ async def _run_sync_body(mirror_id: int):
         mirror_type = mirror.type
         source_url = mirror.source_url
         distribution = mirror.distribution
+        components = mirror.components
         architectures = mirror.architectures
         local_path = mirror.local_path
         repoid = mirror.repoid
@@ -261,13 +262,28 @@ async def _run_sync_body(mirror_id: int):
                 success = False
                 message = f"Release недоступен: {url} http={out.strip() or 'нет'}"
             else:
-                ok, msg = await deb_service.update_mirror(mirror_name)
-                if ok:
-                    pok, pmsg = await deb_service.publish_mirror(mirror_name, dist, architectures or "amd64")
-                    ok = pok
-                    msg = (msg or "") + "\n" + (pmsg or "")
-                success = ok
-                message = msg
+                comps = components or "main"
+                # идемпотентная реконсиляция: авто-миграция слитых и устаревших зеркал при обычном sync
+                kok, kmsg = await deb_service.create_mirror(
+                    name=mirror_name,
+                    url=source_url,
+                    distribution=dist,
+                    components=comps,
+                    architectures=architectures or "amd64",
+                )
+                if not kok:
+                    success = False
+                    message = "реконсиляция зеркал: " + (kmsg or "")
+                else:
+                    ok, msg = await deb_service.update_mirror(mirror_name, comps)
+                    if ok:
+                        pok, pmsg = await deb_service.publish_mirror(mirror_name, dist, architectures or "amd64", comps)
+                        ok = pok
+                        msg = (kmsg or "") + "\n" + (msg or "") + "\n" + (pmsg or "")
+                    else:
+                        msg = (kmsg or "") + "\n" + (msg or "")
+                    success = ok
+                    message = msg
         else:
             ok, msg = await rpm_service.sync_mirror(
                 dest_path=local_path,
