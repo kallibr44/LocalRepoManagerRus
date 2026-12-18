@@ -1,4 +1,4 @@
-# Repo Manager 1.2.29
+# Repo Manager 1.2.30
 
 Веб-менеджер локальных зеркал deb и rpm для закрытого контура. Ставится на Oracle Linux 10, отдаёт пакеты через nginx и умеет публиковать свои пакеты.
 
@@ -10,6 +10,7 @@
 - Свои локальные репозитории: rpm, deb и простой каталог файлов.
 - Кэш по запросу: пакет скачивается, когда клиент первый раз его просит.
 - Расписание sync в cron, повтор через час после ошибки, очередь и лимит одновременных sync.
+- Во время sync в списке на главной видны процент, скорость загрузки и число пакетов.
 - Стоп синхронизации, порог свободного места, прокси для исходящих загрузок.
 - Очистка кэша по расписанию.
 - Импорт и экспорт списка зеркал.
@@ -70,9 +71,11 @@ DEB. URL — корень архива, distribution — имя из `dists`.
 ```text
 URL: http://mirror.yandex.ru/debian/
 distribution: bookworm
-components: main
+components: main,universe
 architectures: amd64
 ```
+
+Несколько компонентов (`main,universe` или `main universe`) попадают в одно зеркало и в одну строку для клиента. Дубли убираются, пробелы и запятые равнозначны. Уже разделённые зеркала сами не сливаются: допишите компоненты в основном зеркале, сделайте sync, затем удалите лишнее.
 
 Для `trixie-security` компонент в aptly — `updates/main`, не `main`. Security Ubuntu лежит на том же зеркале, что и релиз: `jammy-security`.
 
@@ -89,7 +92,7 @@ Ubuntu22_jammy|deb|http://mirror.yandex.ru/ubuntu/|jammy|main,restricted,univers
 
 ```text
 baseurl=http://IP/repo/rpm/OL10_BaseOS
-deb http://IP/repo/deb/Ubuntu22_jammy jammy main
+deb http://IP/repo/deb/Ubuntu22_jammy jammy main restricted universe
 ```
 
 ## Меню
@@ -111,13 +114,20 @@ deb http://IP/repo/deb/Ubuntu22_jammy jammy main
 С сервера, от root:
 
 ```bash
-bash /opt/repo-manager/scripts/repo-manager-update.sh apply /root/RM-1.2.29-offline.tar.gz
+bash /opt/repo-manager/scripts/repo-manager-update.sh apply /root/RM-1.2.30-offline.tar.gz
 tail -f /var/lib/repo-manager/logs/update.log
 ```
 
 Откат последней замены кода: кнопка «Откатить» или `repo-manager-update.sh rollback`. Рестарт службы обрывает текущий sync.
 
 ## История
+
+### 1.2.30
+
+- На главной во время sync видно процент, скорость загрузки и число пакетов. Для RPM процент берётся из вывода `dnf reposync`, для DEB — из вывода или оценивается по числу пакетов. Скорость считается по приросту объёма на диске и сглаживается. На странице зеркала её нет.
+- Несколько компонентов DEB (`main,universe`, `main universe`, с дублями) собираются в одно зеркало и в одну строку sources.list. Импорт, экспорт, правка и клиентский файл приводят компоненты к виду `main,universe`.
+- При смене набора компонентов aptly пересоздаёт зеркало, а если `publish switch` не принимает новый набор — публикация пересоздаётся заново.
+- Пароль PostgreSQL экранируется в строке подключения: символы `@`, `/`, `#`, `%` и другие больше не ломают адрес базы (`socket.gaierror: Name or service not known`).
 
 ### 1.2.29
 

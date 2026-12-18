@@ -14,7 +14,7 @@ from app.database import get_db
 from app.models import Mirror, SyncStatus, SyncLog, SyncLog
 from app.schemas import MirrorCreate, MirrorUpdate, MirrorOut
 from app.config import settings
-from app.guards import inside, mirror_field_error, name_error
+from app.guards import apt_line_components, inside, mirror_field_error, name_error, normalize_components
 from app.services.deb import deb_service
 from app.services.rpm import rpm_service
 
@@ -80,6 +80,8 @@ async def create_mirror(data: MirrorCreate, db: AsyncSession = Depends(get_db)):
     _check_inside(local_path, settings.MIRRORS_DIR)
     local_path.mkdir(parents=True, exist_ok=True)
     architectures = data.architectures or ("x86_64" if data.type == "rpm" else "amd64")
+    # все компоненты уходят в одно зеркало: main,universe
+    components = normalize_components(data.components) or "main"
 
     mirror = Mirror(
         name=data.name,
@@ -87,7 +89,7 @@ async def create_mirror(data: MirrorCreate, db: AsyncSession = Depends(get_db)):
         description=data.description,
         source_url=data.source_url,
         distribution=data.distribution,
-        components=data.components,
+        components=components,
         architectures=architectures,
         repoid=data.repoid,
         local_path=str(local_path),
@@ -105,7 +107,7 @@ async def create_mirror(data: MirrorCreate, db: AsyncSession = Depends(get_db)):
                 name=data.name,
                 url=data.source_url,
                 distribution=data.distribution,
-                components=data.components or "main",
+                components=components,
                 architectures=architectures,
             )
             if not ok:
@@ -157,7 +159,7 @@ async def import_mirrors(file: UploadFile = File(...), db: AsyncSession = Depend
                 continue
             name, typ, url = parts[0], parts[1].lower(), parts[2]
             distribution = parts[3] if len(parts) > 3 else ""
-            components = parts[4] if len(parts) > 4 else "main"
+            components = normalize_components(parts[4] if len(parts) > 4 else "") or "main"
             architectures = parts[5] if len(parts) > 5 else ("amd64" if typ == "deb" else "x86_64")
             schedule = parts[6] if len(parts) > 6 else ""
             if typ not in ("rpm", "deb"):
@@ -371,6 +373,8 @@ async def update_mirror(
 
     payload = data.model_dump(exclude_unset=True)
     _check_fields(payload)
+    if "components" in payload:
+        payload["components"] = normalize_components(payload.get("components")) or "main"
     if mirror.type == "deb" and any(key in payload for key in ("source_url", "distribution", "components", "architectures")):
         if mirror.status in (SyncStatus.RUNNING.value, "queued"):
             raise HTTPException(status_code=409, detail="Нельзя менять настройки DEB во время синхронизации")
@@ -424,7 +428,7 @@ async def client_file(mirror_id: int, request: Request, db: AsyncSession = Depen
         )
         filename = f"{mirror.name}.repo"
     else:
-        body = f"deb http://{host}/repo/deb/{mirror.name} {mirror.distribution or 'stable'} {mirror.components or 'main'}\n"
+        body = f"deb http://{host}/repo/deb/{mirror.name} {mirror.distribution or 'stable'} {apt_line_components(mirror.components)}\n"
         filename = f"{mirror.name}.list"
     return PlainTextResponse(body, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 

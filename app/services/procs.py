@@ -10,7 +10,13 @@ progress = {}
 
 _pct = re.compile(r"(\d{1,3})\s*%")
 _downloaded = re.compile(r"Downloaded\s+(\d+)\s+packages", re.I)
+_ansi = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 _disk_at = 0.0
+_speed_samples: dict[int, tuple[float, int]] = {}
+_speed_smooth: dict[int, float] = {}
+_speed_alpha = 0.6
+_speed_min_gap = 4.0
+_speed_stale = 20.0
 
 
 def set_mirror(mirror_id: int):
@@ -19,7 +25,10 @@ def set_mirror(mirror_id: int):
         "line": "запуск",
         "files": 0,
         "size_bytes": 0,
+        "speed_bps": None,
     }
+    _speed_samples.pop(mirror_id, None)
+    _speed_smooth.pop(mirror_id, None)
     return current_mirror_id.set(mirror_id)
 
 
@@ -35,7 +44,7 @@ def note(line: str):
     if mirror_id is None:
         return
     item = progress.setdefault(mirror_id, {})
-    text = line.strip()
+    text = _ansi.sub("", line).strip()
     if text:
         item["line"] = text[:300]
     match = _pct.search(text)
@@ -87,6 +96,43 @@ def set_files(files: int, size_bytes: int):
     item = progress.setdefault(mirror_id, {})
     item["files"] = files
     item["size_bytes"] = size_bytes
+
+
+def sample_bytes(mirror_id: int, size_bytes: int | None):
+    """Скорость как сглаженный прирост объёма за время. Вызывается при каждом опросе прогресса.
+
+    Если объём не менялся дольше _speed_stale секунд, скорость считаем нулевой: качать уже нечего.
+    """
+    if mirror_id is None or size_bytes is None:
+        return None
+    item = progress.setdefault(mirror_id, {})
+    now = time.time()
+    size_bytes = int(size_bytes)
+    last = _speed_samples.get(mirror_id)
+    if last is None:
+        _speed_samples[mirror_id] = (now, size_bytes)
+        item["speed_bps"] = 0
+        return 0
+    at, prev = last
+    if size_bytes < prev:
+        # объём уменьшился: старую точку сбрасываем, скорость не показываем
+        _speed_samples[mirror_id] = (now, size_bytes)
+        item["speed_bps"] = None
+        return None
+    if now - at >= _speed_stale:
+        _speed_smooth.pop(mirror_id, None)
+        _speed_samples[mirror_id] = (now, size_bytes)
+        item["speed_bps"] = 0
+        return 0
+    if size_bytes == prev or now - at < _speed_min_gap:
+        return item.get("speed_bps")
+    instant = (size_bytes - prev) / (now - at)
+    smooth = _speed_smooth.get(mirror_id)
+    smooth = instant if smooth is None else _speed_alpha * instant + (1 - _speed_alpha) * smooth
+    _speed_smooth[mirror_id] = smooth
+    _speed_samples[mirror_id] = (now, size_bytes)
+    item["speed_bps"] = int(smooth)
+    return smooth
 
 
 def untrack(mirror_id):

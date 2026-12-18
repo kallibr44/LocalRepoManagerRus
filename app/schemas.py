@@ -1,6 +1,8 @@
 from datetime import datetime
 from typing import Optional, List
-from pydantic import BaseModel, Field, ConfigDict
+from pydantic import BaseModel, Field, ConfigDict, field_validator
+
+from app.guards import normalize_components
 
 
 # ========== Mirror ==========
@@ -17,6 +19,12 @@ class MirrorBase(BaseModel):
     schedule: Optional[str] = None
     enabled: bool = True
 
+    @field_validator("components")
+    @classmethod
+    def _norm_components(cls, value: Optional[str]) -> Optional[str]:
+        """'main, universe' -> 'main,universe': один набор компонентов в одну строку."""
+        return normalize_components(value) or value
+
 
 class MirrorCreate(MirrorBase):
     pass
@@ -31,6 +39,11 @@ class MirrorUpdate(BaseModel):
     repoid: Optional[str] = None
     schedule: Optional[str] = None
     enabled: Optional[bool] = None
+
+    @field_validator("components")
+    @classmethod
+    def _norm_components(cls, value: Optional[str]) -> Optional[str]:
+        return normalize_components(value) or value
 
 
 class MirrorOut(MirrorBase):

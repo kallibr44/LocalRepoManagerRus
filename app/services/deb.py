@@ -14,15 +14,23 @@ from pathlib import Path
 from typing import Optional, Tuple
 
 from app.config import settings
-from app.guards import aptly_show_mismatch, indexes_from_release, publish_arch_flag, sum_package_sizes
+from app.guards import (
+    aptly_show_mismatch,
+    indexes_from_release,
+    normalize_components,
+    parse_components,
+    publish_arch_flag,
+    sum_package_sizes,
+)
 
 logger = logging.getLogger(__name__)
 
 
 async def run_cmd(cmd: list[str], cwd: Optional[str] = None) -> Tuple[int, str, str]:
     """Запуск команды асинхронно. stdbuf отдаёт строки сразу, чтобы счётчик не ждал конца процесса."""
-    from app.services.procs import track, untrack, note
+    from app.services.procs import track, untrack
     from app.services.proxy import proxy_env
+    from app.services.stream import drain
     env = proxy_env()
     env["PYTHONUNBUFFERED"] = "1"
     if cmd and cmd[0] != "stdbuf" and Path("/usr/bin/stdbuf").is_file():
@@ -39,13 +47,7 @@ async def run_cmd(cmd: list[str], cwd: Optional[str] = None) -> Tuple[int, str, 
     chunks = []
     try:
         assert process.stdout is not None
-        while True:
-            line = await process.stdout.readline()
-            if not line:
-                break
-            text = line.decode(errors="replace")
-            chunks.append(text)
-            note(text)
+        await drain(process, chunks)
         code = await process.wait()
         output = "".join(chunks)
         return code, output, ""
@@ -86,7 +88,7 @@ def _estimate_key(url: str, distribution: str, components: str, architectures: s
     return "|".join([
         (url or "").rstrip("/").lower(),
         (distribution or "stable").strip(),
-        components or "main",
+        normalize_components(components) or "main",
         architectures or "amd64",
     ])
 
@@ -134,8 +136,9 @@ class DebService:
             url,
             distribution,
         ]
-        # components добавляются как отдельные аргументы
-        cmd.extend(components.split(","))
+        # каждый компонент отдельным аргументом: main universe
+        comps = parse_components(components) or ["main"]
+        cmd.extend(comps)
 
         try:
             names = await self.list_mirrors()
@@ -146,7 +149,7 @@ class DebService:
             text = out or err
             if code != 0:
                 return False, (text or "aptly mirror show")[:800]
-            reason = aptly_show_mismatch(text, url, distribution, components, architectures)
+            reason = aptly_show_mismatch(text, url, distribution, ",".join(comps), architectures)
             if reason:
                 return False, reason
             return True, "подхвачено существующее зеркало aptly"
@@ -167,18 +170,29 @@ class DebService:
         old_distribution: str,
         old_components: str,
     ) -> Tuple[bool, str]:
-        """Применяет URL и архитектуру в aptly. Смена дистрибутива или компонентов создаёт зеркало заново."""
+        """Применяет URL и архитектуру в aptly. Смена дистрибутива или набора компонентов создаёт зеркало заново."""
         architectures = (architectures or "amd64").replace(" ", "")
-        components = components or "main"
+        comps = parse_components(components) or ["main"]
+        old_comps = parse_components(old_components) or ["main"]
+        components = ",".join(comps)
         distribution = distribution or "stable"
         exists = name in await self.list_mirrors()
         if not exists:
             return await self.create_mirror(name, url, distribution, components, architectures)
 
-        if distribution != (old_distribution or "stable") or components != (old_components or "main"):
+        if distribution != (old_distribution or "stable") or comps != old_comps:
             code, out, err = await run_cmd([self.aptly, "mirror", "drop", "-force", name])
             if code != 0:
-                return False, err or out
+                text = err or out or ""
+                if "publish" in text.lower():
+                    # снимок ещё опубликован: снимаем публикацию и пробуем ещё раз
+                    await run_cmd([
+                        self.aptly, "publish", "drop",
+                        old_distribution or "stable", f"filesystem:default:{name}",
+                    ])
+                    code, out, err = await run_cmd([self.aptly, "mirror", "drop", "-force", name])
+                if code != 0:
+                    return False, err or out
             return await self.create_mirror(name, url, distribution, components, architectures)
 
         code, out, err = await run_cmd([
@@ -228,9 +242,25 @@ class DebService:
             code, out, err = await run_cmd([
                 self.aptly, "publish", "switch", arch, distribution, prefix, snapshot,
             ])
-            if code != 0:
-                return False, err or out
-            return True, out
+            if code == 0:
+                return True, out
+            text = (err or out or "")
+            if not _new_component_error(text):
+                return False, text
+            # Набор компонентов сменился: switch это не принимает, перепубликуем снимок заново.
+            code2, out2, err2 = await run_cmd([self.aptly, "publish", "drop", distribution, prefix])
+            if code2 != 0:
+                return False, ((err2 or out2 or text)[:400])
+            code3, out3, err3 = await run_cmd([
+                self.aptly, "publish", "snapshot",
+                arch,
+                f"-distribution={distribution}",
+                snapshot,
+                prefix,
+            ])
+            if code3 != 0:
+                return False, ((err3 or out3 or "")[:400] + "\nПубликация снята, повторите sync").strip()
+            return True, out3
 
         code, out, err = await run_cmd([
             self.aptly, "publish", "snapshot",
@@ -491,6 +521,11 @@ def mirror_drop_ok(notes: list[str]) -> bool:
         if "not found" in low or "не найден" in low:
             return True
     return False
+
+
+def _new_component_error(text: str) -> bool:
+    """Ошибка aptly про компонент: значит в снимке появился новый компонент."""
+    return "component" in (text or "").lower()
 
 
 def _db_broken(text: str) -> bool:

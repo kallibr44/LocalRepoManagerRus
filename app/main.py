@@ -1,4 +1,5 @@
 import logging
+import os
 import shutil
 import asyncio
 from contextlib import asynccontextmanager
@@ -13,6 +14,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy import select, update, text
 
 from app.config import settings
+from app.guards import apt_line_components
 from app.services.proxy import load_proxy, save_proxy, redact_proxy_url, load_min_free_gb, save_min_free_gb, load_max_sync, save_max_sync, load_retry, save_retry
 from app.database import init_db, get_db, AsyncSessionLocal, engine
 from app.models import Mirror, LocalRepo, SyncLog, SyncStatus, CacheRepo
@@ -85,6 +87,9 @@ async def lifespan(app: FastAPI):
 BASE_DIR = Path(__file__).resolve().parent
 APP_VERSION = (BASE_DIR.parent / "VERSION").read_text().strip() if (BASE_DIR.parent / "VERSION").exists() else "0"
 
+# Docker-сборка: обновление из интерфейса отключено (обновление = новый образ).
+DOCKER_MODE = os.environ.get("RM_DOCKER", "") == "1"
+
 app = FastAPI(
     title="Repo Manager",
     description="Менеджер зеркалируемых репозиториев deb и rpm + публикация локальных пакетов",
@@ -121,6 +126,7 @@ async def index(request: Request, db: AsyncSession = Depends(get_db)):
             "mirrors": mirrors_list,
             "local_repos": repos_list,
             "version": APP_VERSION,
+            "hide_update": DOCKER_MODE,
         },
     )
 
@@ -142,11 +148,11 @@ async def mirror_page(mirror_id: int, request: Request, db: AsyncSession = Depen
             f"gpgcheck=0\nenabled=1\n"
         )
     else:
-        client_snippet = f"deb http://{host}/repo/deb/{mirror.name} {mirror.distribution or 'stable'} {mirror.components or 'main'}\n"
+        client_snippet = f"deb http://{host}/repo/deb/{mirror.name} {mirror.distribution or 'stable'} {apt_line_components(mirror.components)}\n"
     return templates.TemplateResponse(
         request,
         "mirror.html",
-        {"mirror": mirror, "logs": logs.scalars().all(), "client_snippet": client_snippet, "version": APP_VERSION},
+        {"mirror": mirror, "logs": logs.scalars().all(), "client_snippet": client_snippet, "version": APP_VERSION, "hide_update": DOCKER_MODE},
     )
 
 

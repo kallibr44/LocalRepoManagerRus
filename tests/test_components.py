@@ -1,0 +1,230 @@
+import ast
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+from app.guards import (
+    apt_line_components,
+    components_error,
+    deb_index_names,
+    mirror_field_error,
+    normalize_components,
+    parse_components,
+)
+from app.schemas import MirrorCreate, MirrorUpdate
+from app.services import procs
+from app.services.stream import drain
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def _load_functions(rel, names, ns=None):
+    path = ROOT / rel
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    keep = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
+    scope = dict(ns or {})
+    exec(compile(ast.Module(keep, []), str(path), "exec"), scope)
+    return scope
+
+
+class ComponentTests(unittest.TestCase):
+    def test_parse(self):
+        self.assertEqual(parse_components("main,universe"), ["main", "universe"])
+        self.assertEqual(parse_components(" main , universe  main "), ["main", "universe"])
+        self.assertEqual(parse_components("main universe"), ["main", "universe"])
+        self.assertEqual(parse_components("updates/main, main"), ["updates/main", "main"])
+        self.assertEqual(parse_components(""), [])
+        self.assertEqual(parse_components(None), [])
+
+    def test_normalize(self):
+        self.assertEqual(normalize_components(" main , universe "), "main,universe")
+        self.assertEqual(normalize_components("main\tuniverse"), "main,universe")
+        self.assertEqual(normalize_components(""), "")
+
+    def test_apt_line(self):
+        self.assertEqual(apt_line_components("main,universe"), "main universe")
+        self.assertEqual(apt_line_components("main universe"), "main universe")
+        self.assertEqual(apt_line_components("main,main"), "main")
+        self.assertEqual(apt_line_components(""), "main")
+        self.assertEqual(apt_line_components(None), "main")
+
+    def test_validation(self):
+        self.assertIsNone(components_error("main, universe"))
+        self.assertIsNone(components_error("updates/main"))
+        self.assertIsNotNone(components_error(""))
+        self.assertIsNotNone(components_error("main; rm -rf /"))
+        self.assertIsNotNone(components_error("main, ../etc"))
+        self.assertIsNotNone(components_error("main, a//b"))
+        self.assertIsNone(mirror_field_error({"components": "main, universe"}))
+        self.assertIsNone(mirror_field_error({"components": "updates/main"}))
+        self.assertIsNotNone(mirror_field_error({"components": ""}))
+
+    def test_deb_index_names_multi(self):
+        self.assertEqual(
+            deb_index_names("main, universe", "amd64"),
+            ["main/binary-amd64/Packages.gz", "universe/binary-amd64/Packages.gz"],
+        )
+        self.assertEqual(
+            deb_index_names("main universe", "amd64 arm64"),
+            [
+                "main/binary-amd64/Packages.gz",
+                "main/binary-arm64/Packages.gz",
+                "universe/binary-amd64/Packages.gz",
+                "universe/binary-arm64/Packages.gz",
+            ],
+        )
+
+    def test_schema_normalizes(self):
+        created = MirrorCreate(
+            name="Ubuntu22", type="deb", source_url="http://mirror.yandex.ru/ubuntu/",
+            distribution="jammy", components=" main , universe main ",
+        )
+        self.assertEqual(created.components, "main,universe")
+        updated = MirrorUpdate(components="main universe")
+        self.assertEqual(updated.components, "main,universe")
+        self.assertIsNone(MirrorUpdate(description="x").components)
+
+    def test_new_component_error(self):
+        ns = _load_functions("app/services/deb.py", {"_new_component_error"})
+        check = ns["_new_component_error"]
+        self.assertTrue(check("ERROR: unable to switch: components differ"))
+        self.assertFalse(check("ERROR: database locked"))
+
+
+class _FakeStdout:
+    def __init__(self, chunks):
+        self._chunks = list(chunks)
+
+    async def read(self, n=-1):
+        return self._chunks.pop(0) if self._chunks else b""
+
+
+class StreamTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cr_and_ansi_progress(self):
+        procs.progress.clear()
+        token = procs.set_mirror(7)
+        try:
+            chunks = []
+            proc = SimpleNamespace(stdout=_FakeStdout([
+                b"pkg1.rpm [downloaded] 5%\r",
+                b"\x1b[32m 45%\x1b[0m\r100%\n",
+            ]))
+            await drain(proc, chunks)
+            item = procs.get_progress(7)
+            self.assertEqual(item["percent"], 100)
+            self.assertEqual(item["files"], 1)
+            self.assertNotIn("\x1b", item["line"])
+            self.assertIn("100%", item["line"])
+        finally:
+            procs.current_mirror_id.reset(token)
+
+    async def test_tail_without_newline(self):
+        procs.progress.clear()
+        token = procs.set_mirror(8)
+        try:
+            chunks = []
+            proc = SimpleNamespace(stdout=_FakeStdout([b"no newline"]))
+            await drain(proc, chunks)
+            self.assertEqual(chunks, ["no newline"])
+            self.assertEqual(procs.get_progress(8)["line"], "no newline")
+        finally:
+            procs.current_mirror_id.reset(token)
+
+
+class SpeedTests(unittest.TestCase):
+    def setUp(self):
+        procs.progress.clear()
+        procs._speed_samples.clear()
+        procs._speed_smooth.clear()
+
+    def test_ema_and_reset(self):
+        token = procs.set_mirror(42)
+        try:
+            with mock.patch.object(procs.time, "time") as clock:
+                clock.return_value = 1000.0
+                self.assertEqual(procs.sample_bytes(42, 100), 0)
+                clock.return_value = 1005.0
+                self.assertAlmostEqual(procs.sample_bytes(42, 5_000_100), 1_000_000)
+                clock.return_value = 1010.0
+                self.assertAlmostEqual(procs.sample_bytes(42, 15_000_100), 1_600_000)
+                self.assertEqual(procs.get_progress(42)["speed_bps"], 1_600_000)
+                # слишком частый опрос: скорость не пересчитываем
+                clock.return_value = 1012.0
+                self.assertAlmostEqual(procs.sample_bytes(42, 15_500_100), 1_600_000)
+                # объём не растёт дольше 20 с: скорость ноль
+                clock.return_value = 1040.0
+                self.assertEqual(procs.sample_bytes(42, 15_500_100), 0)
+        finally:
+            procs.current_mirror_id.reset(token)
+        token = procs.set_mirror(42)
+        try:
+            with mock.patch.object(procs.time, "time") as clock:
+                clock.return_value = 2000.0
+                # после сброса первая точка всегда ноль
+                self.assertEqual(procs.sample_bytes(42, 9_000_000), 0)
+        finally:
+            procs.current_mirror_id.reset(token)
+
+    def test_decrease_drops_speed(self):
+        token = procs.set_mirror(43)
+        try:
+            with mock.patch.object(procs.time, "time") as clock:
+                clock.return_value = 100.0
+                procs.sample_bytes(43, 1000)
+                clock.return_value = 105.0
+                self.assertAlmostEqual(procs.sample_bytes(43, 2000), 200)
+                clock.return_value = 110.0
+                self.assertIsNone(procs.sample_bytes(43, 500))
+        finally:
+            procs.current_mirror_id.reset(token)
+
+    def test_none_and_unknown(self):
+        self.assertIsNone(procs.sample_bytes(999, None))
+        self.assertIsNone(procs.sample_bytes(None, 100))
+
+
+class SyncProgressTests(unittest.TestCase):
+    def setUp(self):
+        self.ns = _load_functions(
+            "app/api/sync.py",
+            {"_downloaded_bytes", "_fallback_percent"},
+            {"_sync_base": {}, "_totals": {}},
+        )
+        self.deb = SimpleNamespace(id=1, type="deb")
+        self.rpm = SimpleNamespace(id=2, type="rpm")
+
+    def test_downloaded_bytes(self):
+        dl = self.ns["_downloaded_bytes"]
+        self.ns["_sync_base"][1] = {"bytes": None}
+        self.ns["_sync_base"][2] = {"bytes": None}
+        # первая точка задаёт базу
+        self.assertEqual(dl(self.deb, 999, 1000), 0)
+        self.assertEqual(dl(self.deb, 0, 1500), 500)
+        self.assertIsNone(dl(self.deb, 0, None))
+        self.assertEqual(dl(self.rpm, 2000, None), 0)
+        self.assertEqual(dl(self.rpm, 2750, None), 750)
+        self.assertIsNone(dl(SimpleNamespace(id=99, type="deb"), 5, 5))
+
+    def test_fallback_percent(self):
+        fb = self.ns["_fallback_percent"]
+        self.ns["_totals"][1] = {"packages": 200, "bytes": 1_000_000}
+        self.assertEqual(fb(self.deb, 50, None), 25)
+        self.assertEqual(fb(self.deb, 200, None), 99)
+        self.assertIsNone(fb(self.deb, 0, None))
+        # без счётчика пакетов процент идёт по байтам пула
+        self.assertEqual(fb(self.deb, 0, 500_000), 50)
+        # и по остатку оценки с учётом уже опубликованного
+        already = SimpleNamespace(id=1, type="deb", size_bytes=600_000)
+        self.assertEqual(fb(already, 0, 100_000), 25)
+        # берётся максимум оценок
+        self.assertEqual(fb(self.deb, 50, 500_000), 50)
+        self.ns["_totals"][2] = {"packages": None, "bytes": 1_000_000}
+        self.assertEqual(fb(self.rpm, 0, 250_000), 25)
+        self.assertEqual(fb(self.rpm, 0, 2_000_000), 99)
+        self.assertIsNone(fb(self.rpm, 0, None))
+        self.assertIsNone(fb(SimpleNamespace(id=3, type="rpm"), 0, 100))
+
+
+if __name__ == "__main__":
+    unittest.main()

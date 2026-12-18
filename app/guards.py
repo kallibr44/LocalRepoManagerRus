@@ -8,6 +8,7 @@ from urllib.parse import urljoin, urlparse
 
 NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,63}$")
 TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9,._+\- ]{0,199}$")
+COMPONENT = re.compile(r"^[A-Za-z0-9][A-Za-z0-9+._/-]{0,63}$")
 
 
 def fk_needs_rebuild(defn: str | None) -> bool:
@@ -94,6 +95,36 @@ def token_error(value: str | None, label: str) -> str | None:
     return None
 
 
+def parse_components(value: str | None) -> list[str]:
+    """Компоненты одной строки: запятая или пробел, без дублей. 'main, universe' -> ['main', 'universe']."""
+    parts = []
+    for item in re.split(r"[,\s]+", (value or "").strip()):
+        item = item.strip()
+        if item and item not in parts:
+            parts.append(item)
+    return parts
+
+
+def normalize_components(value: str | None) -> str:
+    """Канонический вид для базы: main,universe. Пусто -> ''."""
+    return ",".join(parse_components(value))
+
+
+def components_error(value: str | None) -> str | None:
+    parts = parse_components(value)
+    if not parts:
+        return "Components: укажите хотя бы один, например main"
+    for item in parts:
+        if not COMPONENT.match(item) or ".." in item or "//" in item:
+            return f"Components: '{item}' — только буквы, цифры, точка, _, -, + и /"
+    return None
+
+
+def apt_line_components(value: str | None) -> str:
+    """Компоненты для строки sources.list: через пробел, иначе apt их не примет."""
+    return " ".join(parse_components(value) or ["main"])
+
+
 def mirror_field_error(payload: dict) -> str | None:
     if "source_url" in payload:
         err = url_error(str(payload.get("source_url") or ""))
@@ -105,7 +136,6 @@ def mirror_field_error(payload: dict) -> str | None:
             return err
     for key, label in (
         ("distribution", "Distribution"),
-        ("components", "Components"),
         ("architectures", "Architectures"),
         ("repoid", "Repoid"),
     ):
@@ -113,6 +143,10 @@ def mirror_field_error(payload: dict) -> str | None:
             err = token_error(payload.get(key), label)
             if err:
                 return err
+    if "components" in payload:
+        err = components_error(payload.get("components"))
+        if err:
+            return err
     return None
 
 
@@ -164,7 +198,7 @@ def shown_package_count(on_disk: int | None, from_log: int) -> int:
 
 def deb_index_names(components: str, architectures: str) -> list[str]:
     """Стандартные пути Packages.gz. binary-amd64 уже включает пакеты all."""
-    comps = [item.strip() for item in (components or "main").split(",") if item.strip()]
+    comps = parse_components(components) or ["main"]
     archs = []
     for item in (architectures or "amd64").replace(",", " ").split():
         item = item.strip()

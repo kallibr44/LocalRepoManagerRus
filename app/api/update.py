@@ -1,3 +1,4 @@
+import os
 import shutil
 import subprocess
 import tarfile
@@ -11,7 +12,18 @@ from app.database import get_db
 from app.guards import tar_member_error
 from app.models import Mirror, SyncStatus
 
-router = APIRouter(prefix="/api/update", tags=["update"])
+
+def _update_disabled_in_docker() -> None:
+    """В Docker-сборке обновление из интерфейса отключено: код жив в образе,
+    обновление = сборка/pull нового образа."""
+    if os.environ.get("RM_DOCKER", "") == "1":
+        raise HTTPException(
+            status_code=403,
+            detail="Обновление из интерфейса в Docker-сборке отключено. Обновляйте новым образом контейнера.",
+        )
+
+
+router = APIRouter(prefix="/api/update", tags=["update"], dependencies=[Depends(_update_disabled_in_docker)])
 
 UPDATES = Path("/var/lib/repo-manager/updates")
 INSTALL = Path("/opt/repo-manager")

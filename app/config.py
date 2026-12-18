@@ -1,4 +1,5 @@
 from pathlib import Path
+from urllib.parse import quote
 from pydantic_settings import BaseSettings
 
 
@@ -21,8 +22,11 @@ class Settings(BaseSettings):
     
     @property
     def DATABASE_URL(self) -> str:
+        # пароль и логин экранируем: @, /, #, % в пароле иначе ломают разбор URL
+        user = quote(self.POSTGRES_USER or "", safe="")
+        password = quote(self.POSTGRES_PASSWORD or "", safe="")
         return (
-            f"postgresql+asyncpg://{self.POSTGRES_USER}:{self.POSTGRES_PASSWORD}"
+            f"postgresql+asyncpg://{user}:{password}"
             f"@{self.POSTGRES_HOST}:{self.POSTGRES_PORT}/{self.POSTGRES_DB}"
         )
     
@@ -46,6 +50,7 @@ class Settings(BaseSettings):
     model_config = {
         "env_file": ".env",
         "env_file_encoding": "utf-8",
+        "extra": "ignore",
     }
 
 

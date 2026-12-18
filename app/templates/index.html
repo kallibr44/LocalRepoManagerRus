@@ -269,7 +269,8 @@
                     </div>
                     <div class="mb-3 edit-deb">
                         <label class="form-label">Components</label>
-                        <input class="form-control" name="components" id="editComponents">
+                        <input class="form-control" name="components" id="editComponents" placeholder="main,universe">
+                        <div class="form-text">Через запятую или пробел: main,universe — одно зеркало, оба компонента.</div>
                     </div>
                     <div class="mb-3">
                         <label class="form-label">Architectures</label>
@@ -333,8 +334,9 @@
                         <input type="text" class="form-control" name="distribution">
                     </div>
                     <div class="mb-3 deb-only" style="display:none;">
-                        <label class="form-label">Components (main,universe)</label>
-                        <input type="text" class="form-control" name="components" value="main">
+                        <label class="form-label">Components</label>
+                        <input type="text" class="form-control" name="components" value="main" placeholder="main,universe">
+                        <div class="form-text">Через запятую или пробел. Все компоненты попадут в одно зеркало и в одну строку для клиента.</div>
                     </div>
                     <div class="mb-3">
                         <label class="form-label">Architectures</label>

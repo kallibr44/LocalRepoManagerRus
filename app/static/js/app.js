@@ -161,11 +161,18 @@ function cronHint(input, hintId) {
     const text = humanCron(input.value);
     el.textContent = input.value.trim() ? text : 'пример: 0 3 * * * — каждый день в 03:00';
 }
+function aptComponents(value) {
+    const seen = [];
+    String(value || '').split(/[\s,]+/).forEach(item => {
+        if (item && !seen.includes(item)) seen.push(item);
+    });
+    return seen.length ? seen.join(' ') : 'main';
+}
 function copyMirrorLine(btn) {
     const host = location.hostname;
     const line = btn.dataset.type === 'rpm'
         ? '[' + btn.dataset.name + ']\nname=' + btn.dataset.name + '\nbaseurl=http://' + host + '/repo/rpm/' + btn.dataset.name + '\ngpgcheck=0\nenabled=1\n'
-        : 'deb http://' + host + '/repo/deb/' + btn.dataset.name + ' ' + btn.dataset.dist + ' ' + btn.dataset.comp;
+        : 'deb http://' + host + '/repo/deb/' + btn.dataset.name + ' ' + btn.dataset.dist + ' ' + aptComponents(btn.dataset.comp);
     navigator.clipboard.writeText(line).then(() => toast('Строка скопирована'));
 }
 function showTab(name) {
@@ -577,16 +584,25 @@ async function pollProgress() {
         if (data.status === 'running') {
             if (wrap) wrap.classList.remove('d-none');
             if (label) label.classList.remove('d-none');
-            if (bar && data.percent !== null && data.percent !== undefined) {
-                bar.style.width = data.percent + '%';
-                bar.classList.remove('progress-bar-striped', 'progress-bar-animated', 'bar-unknown');
-                if (label) label.textContent = data.percent + '% · ' + data.files + ' пакетов';
-            } else if (bar) {
-                bar.style.width = '';
-                bar.classList.remove('progress-bar-striped', 'progress-bar-animated');
-                bar.classList.add('bar-unknown');
+            const hasPct = data.percent !== null && data.percent !== undefined;
+            const speed = fmtSpeed(data.speed_bps);
+            if (bar) {
+                if (hasPct) {
+                    bar.style.width = Math.min(100, Number(data.percent)) + '%';
+                    bar.classList.remove('progress-bar-striped', 'progress-bar-animated', 'bar-unknown');
+                } else {
+                    bar.style.width = '';
+                    bar.classList.remove('progress-bar-striped', 'progress-bar-animated');
+                    bar.classList.add('bar-unknown');
+                }
+            }
+            if (label) {
+                const bits = [];
+                if (hasPct) bits.push(Number(data.percent) + '%');
+                if (speed) bits.push(speed);
                 const files = Number(data.files) || 0;
-                if (label) label.textContent = files ? ('идёт синхронизация · ' + files + ' пакетов') : 'идёт синхронизация';
+                if (files) bits.push(files + ' пакетов');
+                label.textContent = bits.length ? bits.join(' · ') : 'идёт синхронизация';
             }
         } else {
             if (wrap) wrap.classList.add('d-none');
@@ -608,6 +624,14 @@ if (sessionStorage.getItem('debPoolHint')) {
 }
 function fmtCount(n) {
     return String(n).replace(/\B(?=(\d{3})+(?!\d))/g, ' ');
+}
+function fmtSpeed(bps) {
+    const n = Number(bps) || 0;
+    if (n <= 0) return '';
+    const mb = n / 1048576;
+    if (mb >= 10) return Math.round(mb) + ' МБ/с';
+    if (mb >= 1) return mb.toFixed(1) + ' МБ/с';
+    return Math.max(1, Math.round(n / 1024)) + ' КБ/с';
 }
 async function loadEstimates() {
     const cards = Array.from(document.querySelectorAll('.mirror-card[data-type="deb"]'));
