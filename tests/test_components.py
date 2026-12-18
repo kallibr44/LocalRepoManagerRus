@@ -98,7 +98,7 @@ class ComponentTests(unittest.TestCase):
     def test_release_components(self):
         ns = _load_functions(
             "app/services/deb.py",
-            {"_release_components"},
+            {"_release_components", "_components_match"},
             {"parse_components": parse_components, "Path": Path},
         )
         check = ns["_release_components"]
@@ -114,6 +114,22 @@ class ComponentTests(unittest.TestCase):
         finally:
             path.unlink(missing_ok=True)
             tmp.rmdir()
+
+    def test_components_match_is_order_insensitive(self):
+        # aptly пишет Components: в Release в отсортированном порядке:
+        # план main,extra и на диске 'extra main' — один набор, путь switch, не republish
+        ns = _load_functions(
+            "app/services/deb.py",
+            {"_components_match"},
+            {"parse_components": parse_components},
+        )
+        match = ns["_components_match"]
+        self.assertTrue(match(["extra", "main"], ["main", "extra"]))
+        self.assertTrue(match(["main", "multiverse", "restricted", "universe"], ["universe", "main", "restricted", "multiverse"]))
+        self.assertTrue(match(["main"], ["main"]))
+        self.assertFalse(match(["main"], ["main", "extra"]))
+        self.assertFalse(match(["main", "extra"], ["main"]))
+        self.assertFalse(match([], ["main"]))
 
 
 class ComponentMirrorPlanTests(unittest.TestCase):

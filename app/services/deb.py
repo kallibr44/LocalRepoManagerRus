@@ -330,7 +330,7 @@ class DebService:
         if published:
             want_comps = parse_components(components) or ["main"]
             on_disk = _release_components(release)
-            if on_disk is not None and on_disk != want_comps:
+            if on_disk is not None and not _components_match(on_disk, want_comps):
                 # миграция слитого зеркала: набор компонентов в публикации не тот — пересоздать
                 return await self._republish(name, distribution, arch, prefix, want_comps, snapshots, "компоненты публикации не совпадают с планом")
             ok, msg = await self._switch_components(arch, distribution, prefix, list(zip(comps, snapshots)))
@@ -570,13 +570,7 @@ class DebService:
             if item != name and base_app_name(item) == name:
                 targets.add(item)
 
-        code, out, err = await run_cmd([self.aptly, "snapshot", "list", "-raw"])
-        snapshots = [line.strip() for line in out.splitlines() if line.strip()] if code == 0 else []
-        for snapshot in snapshots:
-            if not any(snapshot == item or snapshot.startswith(f"{item}-") for item in targets):
-                continue
-            c, o, e = await run_cmd([self.aptly, "snapshot", "drop", "-force", snapshot])
-            notes.append(e or o or f"snapshot {snapshot}: {c}")
+        # публикацию снимаем ПЕРЕД снимками: aptly не даёт удалить опубликованный снимок
         seen = set()
         for prefix, dist, pub_name in await self.list_publishes():
             if pub_name != name:
@@ -589,6 +583,13 @@ class DebService:
         if guessed and (prefix, guessed) not in seen:
             c, o, e = await run_cmd([self.aptly, "publish", "drop", guessed, prefix])
             notes.append(e or o or f"publish {prefix} {guessed}: {c}")
+        code, out, err = await run_cmd([self.aptly, "snapshot", "list", "-raw"])
+        snapshots = [line.strip() for line in out.splitlines() if line.strip()] if code == 0 else []
+        for snapshot in snapshots:
+            if not any(snapshot == item or snapshot.startswith(f"{item}-") for item in targets):
+                continue
+            c, o, e = await run_cmd([self.aptly, "snapshot", "drop", "-force", snapshot])
+            notes.append(e or o or f"snapshot {snapshot}: {c}")
         for item in sorted(targets):
             c, o, e = await run_cmd([self.aptly, "mirror", "drop", "-force", item])
             text = (e or o or "").strip()
@@ -681,6 +682,12 @@ def _release_components(release_path: Path) -> list[str] | None:
         if line.lower().startswith("components:"):
             return parse_components(line.split(":", 1)[1])
     return None
+
+
+def _components_match(on_disk: list[str], want: list[str]) -> bool:
+    """Наборы компонентов совпадают? aptly пишет Components: в Release в отсортированном
+    порядке, поэтому сравниваем множества: план main,extra и на диске 'extra main' — одно и то же."""
+    return set(on_disk) == set(want)
 
 
 def _db_broken(text: str) -> bool:
