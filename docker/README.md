@@ -6,6 +6,8 @@
 
 Функциональность как у оригинала: зеркала RPM и DEB, свои локальные репозитории,
 кэш по запросу, расписания sync в cron, прокси, очистка кэша, импорт/экспорт списка зеркал.
+Несколько компонентов DEB — под капотом отдельные aptly-зеркала (по одному на компоненту),
+публикация при этом одна.
 
 Отличие от «железной» установки: обновление из интерфейса отключено (код жив в образе —
 обновление = собрать/pull новый образ), вместо systemd — supervisor.
@@ -38,7 +40,7 @@ curl -s http://127.0.0.1:8000/health
 ## Без compose (чистый docker)
 
 ```bash
-docker build -f docker/Dockerfile -t repo-manager:1.2.30 .
+docker build -f docker/Dockerfile -t repo-manager:1.2.31 .
 
 docker run -d --name repo-manager \
   --restart unless-stopped \
@@ -48,7 +50,7 @@ docker run -d --name repo-manager \
   -e TZ='Europe/Moscow' \
   -v repo-manager-data:/var/lib/repo-manager \
   -v repo-manager-pg:/var/lib/postgresql \
-  repo-manager:1.2.30
+  repo-manager:1.2.31
 ```
 
 ## Переменные окружения

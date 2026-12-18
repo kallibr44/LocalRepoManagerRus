@@ -1,4 +1,4 @@
-# Repo Manager 1.2.30
+# Repo Manager 1.2.31
 
 Веб-менеджер локальных зеркал deb и rpm для закрытого контура. Ставится на Oracle Linux 10, отдаёт пакеты через nginx и умеет публиковать свои пакеты.
 
@@ -7,6 +7,7 @@
 ## Что умеет
 
 - Зеркала RPM через `dnf reposync` и DEB через `aptly`.
+- Несколько компонентов DEB: под капотом отдельное aptly-зеркало на каждую компоненту, публикация одна — клиент получает все компоненты из одного репозитория.
 - Свои локальные репозитории: rpm, deb и простой каталог файлов.
 - Кэш по запросу: пакет скачивается, когда клиент первый раз его просит.
 - Расписание sync в cron, повтор через час после ошибки, очередь и лимит одновременных sync.
@@ -75,7 +76,7 @@ components: main,universe
 architectures: amd64
 ```
 
-Несколько компонентов (`main,universe` или `main universe`) попадают в одно зеркало и в одну строку для клиента. Дубли убираются, пробелы и запятые равнозначны. Уже разделённые зеркала сами не сливаются: допишите компоненты в основном зеркале, сделайте sync, затем удалите лишнее.
+Несколько компонентов (`main,universe` или `main universe`) — под капотом отдельное aptly-зеркало на каждую компоненту (имена вида `имя--компонента`), но публикация одна: в `dists` и `pool` каждая компонента лежит отдельно, а клиентская строка одна. Дубли убираются, пробелы и запятые равнозначны. При смене набора компонентов aptly-зеркала пересоздаются на следующем sync; общий пул aptly переиспользуется, пакеты не перекачиваются. Одиночная компонента — одно aptly-зеркало с именем приложения, как раньше.
 
 Для `trixie-security` компонент в aptly — `updates/main`, не `main`. Security Ubuntu лежит на том же зеркале, что и релиз: `jammy-security`.
 
@@ -114,7 +115,7 @@ deb http://IP/repo/deb/Ubuntu22_jammy jammy main restricted universe
 С сервера, от root:
 
 ```bash
-bash /opt/repo-manager/scripts/repo-manager-update.sh apply /root/RM-1.2.30-offline.tar.gz
+bash /opt/repo-manager/scripts/repo-manager-update.sh apply /root/RM-1.2.31-offline.tar.gz
 tail -f /var/lib/repo-manager/logs/update.log
 ```
 
@@ -124,22 +125,30 @@ tail -f /var/lib/repo-manager/logs/update.log
 
 Workflow `.github/workflows/docker-release.yml` собирает Docker-образ (`linux/amd64`), публикует его в GitHub Container Registry (`ghcr.io/<owner>/<repo>`) и создаёт GitHub Release.
 
-- **Push тега `v1.2.30`** — тег должен совпадать с файлом `VERSION`. Запускаются тесты, затем образ пушится с тегами `1.2.30`, `1.2`, `latest`, `sha-<short>` и создаётся релиз со списком изменений и командами запуска.
+- **Push тега `v1.2.31`** — тег должен совпадать с файлом `VERSION`. Запускаются тесты, затем образ пушится с тегами `1.2.31`, `1.2`, `latest`, `sha-<short>` и создаётся релиз со списком изменений и командами запуска.
 - **Ручной запуск** (Actions → Docker build, GHCR push and release → Run workflow) — образ пушится с тегом `sha-<short>`; можно указать дополнительный тег (например `edge`). Релиз не создаётся.
 - Нужные права у `GITHUB_TOKEN` уже прописаны в workflow (`contents: write`, `packages: write`). Если в настройках репозитория Actions ограничены, включите Settings → Actions → General → Workflow permissions → Read and write permissions.
 - Пакет в GHCR по умолчанию приватный: сделайте его публичным в настройках пакета или выполните `docker login ghcr.io`.
 
 ```bash
-docker pull ghcr.io/<owner>/<repo>:1.2.30
+docker pull ghcr.io/<owner>/<repo>:1.2.31
 docker run -d --name repo-manager --restart unless-stopped -p 80:80 \
   -e POSTGRES_PASSWORD='смените-меня' \
   -e API_ALLOW='127.0.0.1,172.16.0.0/12' \
   -v repo-manager-data:/var/lib/repo-manager \
   -v repo-manager-pg:/var/lib/postgresql \
-  ghcr.io/<owner>/<repo>:1.2.30
+  ghcr.io/<owner>/<repo>:1.2.31
 ```
 
 ## История
+
+### 1.2.31
+
+- Исправлено слияние нескольких DEB-компонент в `main` (ограничение aptly): на каждую компоненту создаётся отдельное aptly-зеркало `имя--компонента`, а все снимки публикуются одной командой. В `Release` теперь полный `Components: main universe ...`, каждая компонента в своих каталогах `dists/<dist>/<компонента>` и `pool/<компонента>`, пакеты — по своим компонентам.
+- Одиночные зеркала (одна компонента) работают как раньше: одно aptly-зеркало с именем приложения.
+- Миграция автоматическая при sync: слитое legacy-зеркало и устаревшие `имя--*` удаляются, недостающие создаются. Пул aptly переиспользуется, .deb не перекачиваются.
+- Обновление опубликованного зеркала: `publish switch` поштучно на каждую компоненту; при смене набора компонентов публикация пересоздаётся.
+- Список пакетов мультимонпонентного зеркала объединяется по всем aptly-зеркалам приложения.
 
 ### 1.2.30
 
