@@ -1,0 +1,187 @@
+name: Docker build, GHCR push and release
+
+# Сборка Docker-образа (linux/amd64), публикация в GitHub Container Registry
+# и создание GitHub Release:
+#   - push тега вида v1.2.30 (должен совпадать с файлом VERSION);
+#   - ручной запуск (Actions -> Run workflow): образ с тегом sha-<short> и,
+#     если указан input tag, дополнительно с этим тегом; релиз не создаётся.
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Дополнительный тег образа (например edge); пусто — только sha-<short>"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+  packages: write
+
+concurrency:
+  group: docker-release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+
+      - name: Install dependencies
+        run: pip install -r requirements.txt pytest
+
+      - name: Run tests
+        env:
+          PYTHONUTF8: "1"
+        run: python -m pytest tests -q
+
+  image:
+    name: Docker image -> GHCR
+    needs: test
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.prep.outputs.version }}
+      image: ${{ steps.prep.outputs.image }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Read VERSION, verify tag and prepare image tags
+        id: prep
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          EXTRA_TAG: ${{ inputs.tag }}
+        run: |
+          version="$(tr -d ' \t\r\n' < VERSION)"
+          image="ghcr.io/${GITHUB_REPOSITORY,,}"
+          short_sha="$(printf '%s' "$GITHUB_SHA" | cut -c1-7)"
+
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+            tag="${GITHUB_REF_NAME#v}"
+            if [[ "$tag" != "$version" ]]; then
+              echo "::error::Тег ${GITHUB_REF_NAME} не совпадает с VERSION=${version}"
+              exit 1
+            fi
+            minor="${version%.*}"
+            tags="${image}:${version},${image}:${minor},${image}:latest,${image}:sha-${short_sha}"
+          else
+            tags="${image}:sha-${short_sha}"
+            if [[ "$EVENT_NAME" == "workflow_dispatch" && -n "$EXTRA_TAG" ]]; then
+              if [[ ! "$EXTRA_TAG" =~ ^[A-Za-z0-9._-]+$ ]]; then
+                echo "::error::Недопустимый тег образа: ${EXTRA_TAG}"
+                exit 1
+              fi
+              tags="${tags},${image}:${EXTRA_TAG}"
+            fi
+          fi
+
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "image=$image" >> "$GITHUB_OUTPUT"
+          echo "tags=$tags" >> "$GITHUB_OUTPUT"
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Login to GitHub Container Registry
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Build and push
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          file: docker/Dockerfile
+          platforms: linux/amd64
+          push: true
+          tags: ${{ steps.prep.outputs.tags }}
+          labels: |
+            org.opencontainers.image.source=https://github.com/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ steps.prep.outputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Summary
+        shell: bash
+        env:
+          TAGS: ${{ steps.prep.outputs.tags }}
+        run: |
+          {
+            echo "### Docker-образ опубликован"
+            echo
+            echo '```'
+            echo "$TAGS" | tr ',' '\n'
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+  release:
+    name: GitHub Release
+    needs: image
+    if: github.event_name == 'push' && github.ref_type == 'tag' && startsWith(github.ref_name, 'v')
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create GitHub Release
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.image.outputs.version }}
+          IMAGE: ${{ needs.image.outputs.image }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            echo "Релиз $GITHUB_REF_NAME уже существует — пропускаю"
+            exit 0
+          fi
+
+          # Список изменений — коммиты с прошлого тега (если он есть).
+          prev="$(git describe --tags --abbrev=0 "${GITHUB_REF_NAME}^" 2>/dev/null || true)"
+          if [[ -n "$prev" ]]; then
+            changes="$(git log --pretty=format:'- %s' "${prev}..${GITHUB_REF_NAME}")"
+          else
+            changes="$(git log --pretty=format:'- %s' "${GITHUB_REF_NAME}")"
+          fi
+
+          {
+            echo "## Docker-образ"
+            echo
+            echo "Опубликован в GitHub Container Registry: \`${IMAGE}:${VERSION}\`"
+            echo
+            echo '```bash'
+            echo "docker pull ${IMAGE}:${VERSION}"
+            echo "docker pull ${IMAGE}:latest"
+            echo '```'
+            echo
+            echo "Запуск:"
+            echo
+            echo '```bash'
+            echo "docker run -d --name repo-manager --restart unless-stopped -p 80:80 \\"
+            echo "  -e POSTGRES_PASSWORD='смените-меня' -e API_ALLOW='127.0.0.1,172.16.0.0/12' \\"
+            echo "  -v repo-manager-data:/var/lib/repo-manager -v repo-manager-pg:/var/lib/postgresql \\"
+            echo "  ${IMAGE}:${VERSION}"
+            echo '```'
+            if [[ -n "$changes" ]]; then
+              echo
+              echo "## Изменения"
+              echo
+              echo "$changes"
+            fi
+          } > release-notes.md
+
+          gh release create "$GITHUB_REF_NAME" \
+            --title "Repo Manager ${VERSION}" \
+            --notes-file release-notes.md

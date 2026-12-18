@@ -120,6 +120,25 @@ tail -f /var/lib/repo-manager/logs/update.log
 
 Откат последней замены кода: кнопка «Откатить» или `repo-manager-update.sh rollback`. Рестарт службы обрывает текущий sync.
 
+## Docker и GitHub Actions
+
+Workflow `.github/workflows/docker-release.yml` собирает Docker-образ (`linux/amd64`), публикует его в GitHub Container Registry (`ghcr.io/<owner>/<repo>`) и создаёт GitHub Release.
+
+- **Push тега `v1.2.30`** — тег должен совпадать с файлом `VERSION`. Запускаются тесты, затем образ пушится с тегами `1.2.30`, `1.2`, `latest`, `sha-<short>` и создаётся релиз со списком изменений и командами запуска.
+- **Ручной запуск** (Actions → Docker build, GHCR push and release → Run workflow) — образ пушится с тегом `sha-<short>`; можно указать дополнительный тег (например `edge`). Релиз не создаётся.
+- Нужные права у `GITHUB_TOKEN` уже прописаны в workflow (`contents: write`, `packages: write`). Если в настройках репозитория Actions ограничены, включите Settings → Actions → General → Workflow permissions → Read and write permissions.
+- Пакет в GHCR по умолчанию приватный: сделайте его публичным в настройках пакета или выполните `docker login ghcr.io`.
+
+```bash
+docker pull ghcr.io/<owner>/<repo>:1.2.30
+docker run -d --name repo-manager --restart unless-stopped -p 80:80 \
+  -e POSTGRES_PASSWORD='смените-меня' \
+  -e API_ALLOW='127.0.0.1,172.16.0.0/12' \
+  -v repo-manager-data:/var/lib/repo-manager \
+  -v repo-manager-pg:/var/lib/postgresql \
+  ghcr.io/<owner>/<repo>:1.2.30
+```
+
 ## История
 
 ### 1.2.30
@@ -128,6 +147,7 @@ tail -f /var/lib/repo-manager/logs/update.log
 - Несколько компонентов DEB (`main,universe`, `main universe`, с дублями) собираются в одно зеркало и в одну строку sources.list. Импорт, экспорт, правка и клиентский файл приводят компоненты к виду `main,universe`.
 - При смене набора компонентов aptly пересоздаёт зеркало, а если `publish switch` не принимает новый набор — публикация пересоздаётся заново.
 - Пароль PostgreSQL экранируется в строке подключения: символы `@`, `/`, `#`, `%` и другие больше не ломают адрес базы (`socket.gaierror: Name or service not known`).
+- GitHub Actions: автоматическая сборка Docker-образа, публикация в GitHub Container Registry и создание GitHub Release по тегу `v*.*.*` либо вручную из Actions.
 
 ### 1.2.29
 
