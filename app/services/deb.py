@@ -183,7 +183,16 @@ class DebService:
         if distribution != (old_distribution or "stable") or comps != old_comps:
             code, out, err = await run_cmd([self.aptly, "mirror", "drop", "-force", name])
             if code != 0:
-                return False, err or out
+                text = err or out or ""
+                if "publish" in text.lower():
+                    # снимок ещё опубликован: снимаем публикацию и пробуем ещё раз
+                    await run_cmd([
+                        self.aptly, "publish", "drop",
+                        old_distribution or "stable", f"filesystem:default:{name}",
+                    ])
+                    code, out, err = await run_cmd([self.aptly, "mirror", "drop", "-force", name])
+                if code != 0:
+                    return False, err or out
             return await self.create_mirror(name, url, distribution, components, architectures)
 
         code, out, err = await run_cmd([
