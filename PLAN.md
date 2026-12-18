@@ -118,8 +118,8 @@ def base_app_name(aptly_mirror_name) -> str:      # "ubuntu26--main" -> "ubuntu2
 3. `mirror update` скачает только индексы, .deb возьмёт из пула (проверено);
 4. публикация `filesystem:default:ubuntu26` пересоздаётся с 4 компонентами
    (текущая однокомпонентная — сначала `publish drop`).
-Ожидаемый результат: `dists/resolute/{main,multiverse,restricted,multiverse}/`,
-`pool/{main,multiverse,restricted,multiverse}/`, `Components: main multiverse restricted universe`.
+Ожидаемый результат: `dists/resolute/{main,multiverse,restricted,universe}/`,
+`pool/{main,multiverse,restricted,universe}/`, `Components: main multiverse restricted universe`.
 Проверка: `curl .../dists/resolute/Release | grep Components`, клиентская строка из UI.
 
 ### 5. Тесты
