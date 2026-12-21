@@ -55,7 +55,7 @@
                 <h5>Настройки</h5>
                 <form id="editForm">
                     <div class="mb-2"><label class="form-label">URL</label><input class="form-control" id="source_url" value="{{ mirror.source_url }}"></div>
-                    <div class="mb-2 {% if mirror.type != 'deb' %}d-none{% endif %}"><label class="form-label">Distribution</label><input class="form-control" id="distribution" value="{{ mirror.distribution or '' }}"></div>
+                    <div class="mb-2 {% if mirror.type != 'deb' %}d-none{% endif %}"><label class="form-label">Distribution(s)</label><input class="form-control" id="distribution" value="{{ mirror.suites or mirror.distribution or '' }}" placeholder="resolute"><div class="form-text small">Один или несколько suite через пробел: <code>resolute resolute-updates resolute-security</code>. Все suite публикуются в одно зеркало, клиенту нужна одна строка на suite.</div></div>
                     <div class="mb-2 {% if mirror.type != 'deb' %}d-none{% endif %}"><label class="form-label">Components</label><input class="form-control" id="components" value="{{ mirror.components or '' }}" placeholder="main,universe"><div class="form-text small">Через запятую или пробел: оба компонента останутся в одном зеркале.</div></div>
                     <div class="mb-2"><label class="form-label">Architectures</label><input class="form-control" id="architectures" value="{{ mirror.architectures or '' }}"></div>
                     <div class="mb-2 {% if mirror.type != 'rpm' %}d-none{% endif %}"><label class="form-label">Repoid</label><input class="form-control" id="repoid" value="{{ mirror.repoid or '' }}"></div>

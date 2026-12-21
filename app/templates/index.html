@@ -91,7 +91,7 @@
                             <button class="btn btn-sm btn-outline-secondary dropdown-toggle" data-bs-toggle="dropdown" type="button">Ещё</button>
                             <ul class="dropdown-menu">
                                 <li><button class="dropdown-item" type="button"
-                                    data-type="{{ m.type }}" data-name="{{ m.name }}" data-dist="{{ m.distribution or 'stable' }}" data-comp="{{ m.components or 'main' }}"
+                                    data-type="{{ m.type }}" data-name="{{ m.name }}" data-dist="{{ m.distribution or 'stable' }}" data-suites="{{ m.suites or '' }}" data-comp="{{ m.components or 'main' }}"
                                     onclick="copyMirrorLine(this)">Копировать строку</button></li>
                                 <li><button class="dropdown-item" type="button" onclick="editMirror({{ m.id }})">Настройки</button></li>
                                 <li><button class="dropdown-item" type="button" onclick="showContents({{ m.id }}, '{{ m.name }}')">Пакеты</button></li>
@@ -264,8 +264,9 @@
                         <input class="form-control" name="source_url" id="editUrl" required>
                     </div>
                     <div class="mb-3 edit-deb">
-                        <label class="form-label">Distribution</label>
-                        <input class="form-control" name="distribution" id="editDistribution">
+                        <label class="form-label">Distribution(s)</label>
+                        <input class="form-control" name="distribution" id="editDistribution" placeholder="resolute">
+                        <div class="form-text">Один или несколько suite через пробел: <code>resolute resolute-updates resolute-security</code>.</div>
                     </div>
                     <div class="mb-3 edit-deb">
                         <label class="form-label">Components</label>
@@ -330,8 +331,9 @@
                                placeholder="https://...">
                     </div>
                     <div class="mb-3 deb-only" style="display:none;">
-                        <label class="form-label">Distribution (jammy, bookworm...)</label>
-                        <input type="text" class="form-control" name="distribution">
+                        <label class="form-label">Distribution(s) (jammy, bookworm, resolute...)</label>
+                        <input type="text" class="form-control" name="distribution" placeholder="resolute">
+                        <div class="form-text">Один или несколько suite через пробел: <code>resolute resolute-updates resolute-security</code> — все в одно зеркало.</div>
                     </div>
                     <div class="mb-3 deb-only" style="display:none;">
                         <label class="form-label">Components</label>

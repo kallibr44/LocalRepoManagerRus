@@ -17,11 +17,12 @@ from app.config import settings
 from app.guards import (
     aptly_show_mismatch,
     base_app_name,
-    component_mirror_plan,
     indexes_from_release,
     normalize_components,
     parse_components,
+    parse_suites,
     publish_arch_flag,
+    suite_component_plan,
     sum_package_sizes,
 )
 
@@ -123,21 +124,22 @@ class DebService:
         self,
         name: str,
         url: str,
-        distribution: str,
+        suites: str,
         components: str = "main",
         architectures: str = "amd64",
     ) -> Tuple[bool, str]:
         """
-        Реконсиляция зеркал aptly под план компонентов:
-        одно зеркало aptly на каждую компоненту (aptly сливает несколько компонент
-        одного зеркала в первую), одна компонента — зеркало с именем приложения.
-        Лишние зеркала приложения (legacy-слитое, устаревшие name--*) удаляются,
+        Реконсиляция зеркал aptly под план (suite, компонента): одно зеркало aptly
+        на каждую пару suite+компонента (aptly сливает несколько компонент одного
+        зеркала в первую). Одна suite — имя приложения или name--component
+        (обратная совместимость); несколько suite — name--suite__component.
+        Лишние зеркала приложения (legacy-слитое, устаревшие) удаляются,
         недостающие создаются:
-        aptly mirror create -architectures=amd64 name--comp url distribution comp
+        aptly mirror create -architectures=amd64 name--suite__comp url suite comp
         """
-        distribution = distribution or "stable"
-        plan = component_mirror_plan(name, components)
-        plan_names = {mirror_name for mirror_name, _comp in plan}
+        ss = parse_suites(suites) or ["stable"]
+        plan = suite_component_plan(name, ss, components)
+        plan_names = {mirror_name for mirror_name, _suite, _comp in plan}
         try:
             present = set(await self.list_mirrors())
         except RuntimeError as exc:
@@ -147,7 +149,7 @@ class DebService:
         for stale in sorted(present - plan_names):
             if base_app_name(stale) != name:
                 continue
-            ok, msg = await self._drop_aptly_mirror(stale, distribution)
+            ok, msg = await self._drop_aptly_mirror(stale, ss[0])
             if not ok:
                 return False, msg
             present.discard(stale)
@@ -155,19 +157,19 @@ class DebService:
         # 2. Подхватить или создать зеркала плана
         created: list[str] = []
         picked: list[str] = []
-        for mirror_name, comp in plan:
+        for mirror_name, suite, comp in plan:
             if mirror_name in present:
                 code, out, err = await run_cmd([self.aptly, "mirror", "show", mirror_name])
                 text = out or err
                 if code != 0:
-                    await self._rollback(created, distribution)
+                    await self._rollback(created, ss[0])
                     return False, (text or "aptly mirror show")[:800]
-                reason = aptly_show_mismatch(text, url, distribution, comp, architectures)
+                reason = aptly_show_mismatch(text, url, suite, comp, architectures)
                 if reason:
                     # имя занято с другими параметрами: сносим и создаём заново
-                    ok, msg = await self._drop_aptly_mirror(mirror_name, distribution)
+                    ok, msg = await self._drop_aptly_mirror(mirror_name, ss[0])
                     if not ok:
-                        await self._rollback(created, distribution)
+                        await self._rollback(created, ss[0])
                         return False, msg
                 else:
                     picked.append(mirror_name)
@@ -177,12 +179,12 @@ class DebService:
                 f"-architectures={architectures}",
                 mirror_name,
                 url,
-                distribution,
+                suite,
                 comp,
             ]
             code, out, err = await run_cmd(cmd)
             if code != 0:
-                await self._rollback(created, distribution)
+                await self._rollback(created, ss[0])
                 return False, (err or out or f"mirror create {mirror_name}: {code}")[:800]
             created.append(mirror_name)
 
@@ -231,37 +233,37 @@ class DebService:
         self,
         name: str,
         url: str,
-        distribution: str,
+        suites: str,
         components: str,
         architectures: str,
-        old_distribution: str,
+        old_suites: str,
         old_components: str,
     ) -> Tuple[bool, str]:
-        """Применяет URL и архитектуру в aptly. Смена дистрибутива или плана компонентов пересоздаёт зеркала."""
+        """Применяет URL и архитектуру в aptly. Смена suite или плана компонентов пересоздаёт зеркала."""
         architectures = (architectures or "amd64").replace(" ", "")
-        distribution = distribution or "stable"
-        old_distribution = old_distribution or "stable"
+        ss = parse_suites(suites) or ["stable"]
+        old_ss = parse_suites(old_suites) or ["stable"]
         comps = parse_components(components) or ["main"]
-        old_plan = component_mirror_plan(name, old_components)
-        new_plan = component_mirror_plan(name, components)
+        old_plan = suite_component_plan(name, old_ss, old_components)
+        new_plan = suite_component_plan(name, ss, components)
 
-        if distribution != old_distribution or [m for m, _c in old_plan] != [m for m, _c in new_plan]:
+        if ss != old_ss or [m for m, _s, _c in old_plan] != [m for m, _s, _c in new_plan]:
             # планы различаются: снести старые зеркала плана, создать новые (реконсиляция доведёт остальное)
-            for mirror_name, _comp in old_plan:
-                ok, msg = await self._drop_aptly_mirror(mirror_name, old_distribution)
+            for mirror_name, _suite, _comp in old_plan:
+                ok, msg = await self._drop_aptly_mirror(mirror_name, old_ss[0])
                 if not ok:
                     return False, msg
-            return await self.create_mirror(name, url, distribution, ",".join(comps), architectures)
+            return await self.create_mirror(name, url, " ".join(ss), ",".join(comps), architectures)
 
         try:
             present = set(await self.list_mirrors())
         except RuntimeError as exc:
             return False, str(exc)
-        if not all(mirror_name in present for mirror_name, _comp in new_plan):
-            return await self.create_mirror(name, url, distribution, ",".join(comps), architectures)
+        if not all(mirror_name in present for mirror_name, _s, _c in new_plan):
+            return await self.create_mirror(name, url, " ".join(ss), ",".join(comps), architectures)
 
         texts = []
-        for mirror_name, _comp in new_plan:
+        for mirror_name, _suite, _comp in new_plan:
             code, out, err = await run_cmd([
                 self.aptly, "mirror", "edit",
                 f"-archive-url={url}",
@@ -273,11 +275,12 @@ class DebService:
             texts.append(out)
         return True, "\n".join(texts)
 
-    async def update_mirror(self, name: str, components: str = "main") -> Tuple[bool, str]:
-        """aptly mirror update для каждого зеркала плана (последовательно)."""
-        plan = component_mirror_plan(name, components)
+    async def update_mirror(self, name: str, suites: str, components: str = "main") -> Tuple[bool, str]:
+        """aptly mirror update для каждого зеркала плана (suite, компонента), последовательно."""
+        ss = parse_suites(suites) or ["stable"]
+        plan = suite_component_plan(name, ss, components)
         texts = []
-        for mirror_name, _comp in plan:
+        for mirror_name, _suite, _comp in plan:
             code, out, err = await run_cmd([self.aptly, "mirror", "update", mirror_name])
             if code != 0:
                 return False, (err or out or f"mirror update {mirror_name}: {code}")[:800]
@@ -287,59 +290,91 @@ class DebService:
     async def publish_mirror(
         self,
         name: str,
-        distribution: str,
+        suites: str,
         architectures: str = "amd64",
         components: str = "main",
     ) -> Tuple[bool, str]:
-        """Снимок на каждое зеркало плана и одна публикация в filesystem:default.
+        """Снимок на каждое зеркало плана и публикация каждой suite в filesystem:default:<name>.
 
-        aptly сопоставляет снимки с компонентами позиционно: i-й снимок — i-я компонента.
-        Первая публикация — publish snapshot полным набором; обновление — publish switch
-        поштучно на компоненту; миграция слитого зеркала — publish drop и свежая публикация.
+        Несколько suite = несколько публикаций (prefix+distribution) в один каталог:
+        dists/<suite>/..., общий pool/. Внутри suite aptly сопоставляет снимки с
+        компонентами позиционно. Первая публикация suite — publish snapshot полным
+        набором компонентов; обновление — publish switch поштучно; несовпадение
+        компонентов — publish drop и свежая публикация.
         """
         from datetime import datetime
         public = settings.STORAGE_ROOT / "public"
         public.mkdir(parents=True, exist_ok=True)
-        plan = component_mirror_plan(name, components)
-        comps = [comp for _mirror, comp in plan]
-        stamp = datetime.utcnow().strftime("%Y%m%d%H%M%S")
-
-        snapshots: list[str] = []
-        for mirror_name, _comp in plan:
-            snapshot = f"{mirror_name}-{stamp}"
-            ok, msg = await self.create_snapshot(mirror_name, snapshot)
-            if not ok:
-                return False, msg
-            snapshots.append(snapshot)
-
-        prefix = f"filesystem:default:{name}"
+        ss = parse_suites(suites) or ["stable"]
+        plan = suite_component_plan(name, ss, components)
         arch = publish_arch_flag(architectures)
+        prefix = f"filesystem:default:{name}"
+        # микросекунды: два publish подряд не должны пересечься по имени снимка
+        stamp = datetime.utcnow().strftime("%Y%m%d%H%M%S%f")
+
+        # устаревший каталог без единого валидного Release — чистим один раз до публикаций
+        target = public / name
         try:
-            published = any(
-                pub_name == name and dist == distribution
-                for _prefix, dist, pub_name in await self.list_publishes()
-            )
+            publishes = await self.list_publishes()
         except RuntimeError as exc:
             return False, str(exc)
-
-        target = public / name
-        release = target / "dists" / distribution / "Release"
-        if not published and target.is_dir() and not release.is_file():
+        published_dists = {dist for _prefix, dist, pub_name in publishes if pub_name == name}
+        if target.is_dir() and not any(
+            (target / "dists" / suite / "Release").is_file() for suite in ss
+        ) and not published_dists:
             shutil.rmtree(target)
 
+        # сгруппировать план по suite с сохранением порядка
+        by_suite: dict[str, list[tuple[str, str]]] = {}
+        for mirror_name, suite, comp in plan:
+            by_suite.setdefault(suite, []).append((mirror_name, comp))
+
+        messages = []
+        for suite, entries in by_suite.items():
+            snapshots: list[str] = []
+            for mirror_name, _comp in entries:
+                snapshot = f"{mirror_name}-{stamp}"
+                ok, msg = await self.create_snapshot(mirror_name, snapshot)
+                if not ok:
+                    return False, msg
+                snapshots.append(snapshot)
+            suite_comps = [comp for _mirror, comp in entries]
+            ok, msg = await self._publish_suite(
+                name, prefix, suite, arch, suite_comps, snapshots, published_dists,
+            )
+            if not ok:
+                return False, msg
+            messages.append(msg)
+        return True, "\n".join(messages)
+
+    async def _publish_suite(
+        self,
+        name: str,
+        prefix: str,
+        distribution: str,
+        arch: str,
+        comps: list[str],
+        snapshots: list[str],
+        published_dists: set[str],
+    ) -> Tuple[bool, str]:
+        """Одна публикация suite: switch если уже опубликована, иначе publish snapshot."""
+        public = settings.STORAGE_ROOT / "public"
+        target = public / name
+        release = target / "dists" / distribution / "Release"
+        published = distribution in published_dists
+
         if published:
-            want_comps = parse_components(components) or ["main"]
             on_disk = _release_components(release)
-            if on_disk is not None and not _components_match(on_disk, want_comps):
-                # миграция слитого зеркала: набор компонентов в публикации не тот — пересоздать
-                return await self._republish(name, distribution, arch, prefix, want_comps, snapshots, "компоненты публикации не совпадают с планом")
+            if on_disk is not None and not _components_match(on_disk, comps):
+                # набор компонентов в публикации не тот — пересоздать
+                return await self._republish(name, distribution, arch, prefix, comps, snapshots, "компоненты публикации не совпадают с планом")
             ok, msg = await self._switch_components(arch, distribution, prefix, list(zip(comps, snapshots)))
             if ok:
                 return True, msg
             if not _new_component_error(msg):
                 return False, msg
             # switch не принял компоненту: перепубликуем снимки полным набором
-            return await self._republish(name, distribution, arch, prefix, want_comps, snapshots, msg)
+            return await self._republish(name, distribution, arch, prefix, comps, snapshots, msg)
 
         cmd = [
             self.aptly, "publish", "snapshot",
@@ -461,8 +496,28 @@ class DebService:
         code, out, err = await run_cmd(cmd)
         return code == 0, err or out
 
-    async def estimate(self, url: str, distribution: str, components: str, architectures: str) -> dict:
-        """Сколько пакетов и байт в индексе. Кэш 12 часов, без повторной закачки при каждом открытии страницы."""
+    async def estimate(self, url: str, suites: str, components: str, architectures: str) -> dict:
+        """Сколько пакетов и байт в индексах. Для нескольких suite — сумма по ним. Кэш 12 часов."""
+        ss = parse_suites(suites) or ["stable"]
+        if len(ss) == 1:
+            return await self._estimate_cached(url, ss[0], components, architectures)
+        total_packages = 0
+        total_bytes = 0
+        got = False
+        errors = []
+        for suite in ss:
+            payload = await self._estimate_cached(url, suite, components, architectures)
+            if payload.get("error"):
+                errors.append(f"{suite}: {payload['error']}")
+                continue
+            got = True
+            total_packages += int(payload.get("packages") or 0)
+            total_bytes += int(payload.get("bytes") or 0)
+        if not got:
+            return {"packages": None, "bytes": None, "error": "; ".join(errors)[:200] or "индекс не скачался"}
+        return {"packages": total_packages, "bytes": total_bytes, "error": ""}
+
+    async def _estimate_cached(self, url: str, distribution: str, components: str, architectures: str) -> dict:
         key = _estimate_key(url, distribution, components, architectures)
         cached = _estimate_cache().get(key) or {}
         if cached and time.time() - float(cached.get("at") or 0) < _ESTIMATE_TTL and not cached.get("error"):
@@ -556,16 +611,17 @@ class DebService:
             rows.append((prefix, distribution, name))
         return rows
 
-    async def forget_mirror(self, name: str, distribution: str = "", components: str = "") -> list[str]:
-        """Снимает снимки, публикацию и все зеркала aptly приложения (включая legacy-слитое). Пул не чистит."""
+    async def forget_mirror(self, name: str, suites: str = "", components: str = "") -> list[str]:
+        """Снимает снимки, все публикации (по suite) и все зеркала aptly приложения. Пул не чистит."""
         notes = []
         try:
             existing = await self.list_mirrors()
         except RuntimeError:
             existing = []
+        ss = parse_suites(suites)
         targets = {name}
-        if components:
-            targets.update(mirror_name for mirror_name, _comp in component_mirror_plan(name, components))
+        if ss:
+            targets.update(mirror_name for mirror_name, _s, _c in suite_component_plan(name, ss, components))
         for item in existing:
             if item != name and base_app_name(item) == name:
                 targets.add(item)
@@ -578,11 +634,11 @@ class DebService:
             seen.add((prefix, dist))
             c, o, e = await run_cmd([self.aptly, "publish", "drop", dist, prefix])
             notes.append(e or o or f"publish {prefix} {dist}: {c}")
-        guessed = (distribution or "").strip()
         prefix = f"filesystem:default:{name}"
-        if guessed and (prefix, guessed) not in seen:
-            c, o, e = await run_cmd([self.aptly, "publish", "drop", guessed, prefix])
-            notes.append(e or o or f"publish {prefix} {guessed}: {c}")
+        for suite in ss:
+            if (prefix, suite) not in seen:
+                c, o, e = await run_cmd([self.aptly, "publish", "drop", suite, prefix])
+                notes.append(e or o or f"publish {prefix} {suite}: {c}")
         code, out, err = await run_cmd([self.aptly, "snapshot", "list", "-raw"])
         snapshots = [line.strip() for line in out.splitlines() if line.strip()] if code == 0 else []
         for snapshot in snapshots:
@@ -596,9 +652,9 @@ class DebService:
             notes.append(("mirror: %s %s" % (c, text)).strip())
         return notes
 
-    async def drop_mirror(self, name: str, distribution: str = "stable", cleanup: bool = True, components: str = "") -> Tuple[bool, str]:
+    async def drop_mirror(self, name: str, suites: str = "stable", cleanup: bool = True, components: str = "") -> Tuple[bool, str]:
         """Удаляет зеркала приложения и его снимки. Чужие зеркала не трогает."""
-        notes = await self.forget_mirror(name, distribution, components)
+        notes = await self.forget_mirror(name, suites, components)
         text = "\n".join(notes)
         ok = mirror_drop_ok(notes)
         if not cleanup:

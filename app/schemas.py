@@ -51,6 +51,7 @@ class MirrorOut(MirrorBase):
 
     id: int
     local_path: str
+    suites: Optional[str] = None  # полный список suite через пробел (distribution — первый)
     status: str
     last_sync: Optional[datetime] = None
     last_error: Optional[str] = None

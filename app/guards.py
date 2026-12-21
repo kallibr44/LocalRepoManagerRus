@@ -132,8 +132,12 @@ COMP_MIRROR_SEP = "--"
 
 
 def _safe_name_part(value: str | None) -> str:
-    """Компонента как часть имени aptly-зеркала: только допустимые в имени символы."""
-    return re.sub(r"[^A-Za-z0-9._-]", "_", value or "")
+    """Компонента/suite как часть имени aptly-зеркала: только допустимые в имени символы.
+
+    Серии дефисов схлопываются в один: в имени aptly-зеркала не должно быть '--',
+    иначе base_app_name (rpartition по '--') отрежет не ту часть."""
+    text = re.sub(r"[^A-Za-z0-9._-]", "_", value or "")
+    return re.sub(r"-{2,}", "-", text)
 
 
 def component_mirror_plan(name: str, components: str | None) -> list[tuple[str, str]]:
@@ -157,6 +161,70 @@ def base_app_name(aptly_mirror_name: str | None) -> str:
     text = aptly_mirror_name or ""
     head, sep, _tail = text.rpartition(COMP_MIRROR_SEP)
     return head if sep and head else text
+
+
+# Разделитель между suite и компонентой в имени aptly-зеркала для зеркал с несколькими suite.
+# Несколько suite в одном зеркале aptly публикуются как несколько публикаций
+# (prefix+distribution) в один каталог. Каждое зеркало = одна (suite, компонента);
+# имя вида name--suite__component. SUIT_COMP_SEP НЕ содержит '--', поэтому
+# base_app_name (rpartition по '--') по-прежнему корректно отсекает имя приложения.
+SUIT_COMP_SEP = "__"
+
+
+def parse_suites(value: str | None) -> list[str]:
+    """Suite одной строки: через пробел или запятую, без дублей, порядок сохраняется."""
+    return parse_components(value)
+
+
+def normalize_suites(value: str | None) -> str:
+    """Канонический вид для базы: через пробел. Пусто -> ''."""
+    return " ".join(parse_suites(value))
+
+
+def mirror_suites(distribution: str | None, suites: str | None) -> list[str]:
+    """Эффективный список suite зеркала: suites, иначе distribution, иначе stable."""
+    items = parse_suites(suites)
+    if items:
+        return items
+    dist = (distribution or "").strip()
+    return [dist] if dist else ["stable"]
+
+
+def suite_component_plan(name: str, suites, components: str | None) -> list[tuple[str, str, str]]:
+    """План имён aptly-зеркал: [(mirror_name, suite, component)].
+
+    suites — строка ("a b") или уже разобранный список. Одна suite — зеркало с именем
+    приложения (name или name--component, обратная совместимость). Несколько suite —
+    name--suite__component; порядок: сначала suite, внутри suite — компоненты (при
+    публикации aptly сопоставляет снимки с компонентами позиционно внутри одной suite)."""
+    if isinstance(suites, (list, tuple, set)):
+        ss = [s for s in suites if s]
+    else:
+        ss = parse_suites(suites)
+    if not ss:
+        ss = ["stable"]
+    cs = parse_components(components) or ["main"]
+    if len(ss) == 1:
+        suite = ss[0]
+        if len(cs) == 1:
+            return [(name, suite, cs[0])]
+        return [(f"{name}{COMP_MIRROR_SEP}{_safe_name_part(c)}", suite, c) for c in cs]
+    return [
+        (f"{name}{COMP_MIRROR_SEP}{_safe_name_part(s)}{SUIT_COMP_SEP}{_safe_name_part(c)}", s, c)
+        for s in ss
+        for c in cs
+    ]
+
+
+def deb_client_lines(host: str, name: str, suites: str | None, components: str | None, trusted: bool = True) -> list[str]:
+    """Построчно 'deb ...' для sources.list: по строке на suite.
+
+    Репо публикуется без GPG-подписи, поэтому trusted по умолчанию добавляет
+    [trusted=yes] — иначе apt отказывается ('not signed')."""
+    ss = parse_suites(suites) or ["stable"]
+    comps = apt_line_components(components)
+    flag = "[trusted=yes] " if trusted else ""
+    return [f"deb {flag}http://{host}/repo/deb/{name} {suite} {comps}" for suite in ss]
 
 
 def mirror_field_error(payload: dict) -> str | None:

@@ -11,10 +11,15 @@ from app.guards import (
     base_app_name,
     component_mirror_plan,
     components_error,
+    deb_client_lines,
     deb_index_names,
     mirror_field_error,
+    mirror_suites,
     normalize_components,
+    normalize_suites,
     parse_components,
+    parse_suites,
+    suite_component_plan,
 )
 from app.schemas import MirrorCreate, MirrorUpdate
 from app.services import procs
@@ -199,6 +204,72 @@ class ComponentMirrorPlanTests(unittest.TestCase):
         self.assertFalse(drop(["mirror: 0 removed", "mirror: 1 ERROR: database locked"]))
         self.assertFalse(drop([]))
         self.assertFalse(drop(["snapshot x: 0"]))
+
+
+class SuitePlanTests(unittest.TestCase):
+    def test_parse_and_normalize(self):
+        self.assertEqual(parse_suites("resolute resolute-updates,resolute-security resolute"),
+                         ["resolute", "resolute-updates", "resolute-security"])
+        self.assertEqual(parse_suites(""), [])
+        self.assertEqual(parse_suites(None), [])
+        self.assertEqual(normalize_suites(" a , b  a "), "a b")
+        self.assertEqual(normalize_suites(""), "")
+
+    def test_mirror_suites_fallback(self):
+        self.assertEqual(mirror_suites("resolute", None), ["resolute"])
+        self.assertEqual(mirror_suites("resolute", "a b"), ["a", "b"])
+        self.assertEqual(mirror_suites(None, None), ["stable"])
+        self.assertEqual(mirror_suites("", ""), ["stable"])
+
+    def test_single_suite_backward_compatible(self):
+        # одна suite — как раньше: имя приложения или name--component
+        self.assertEqual(suite_component_plan("ubuntu26", "resolute", "main"),
+                         [("ubuntu26", "resolute", "main")])
+        self.assertEqual(suite_component_plan("ubuntu26", "resolute", "main,universe"),
+                         [("ubuntu26--main", "resolute", "main"),
+                          ("ubuntu26--universe", "resolute", "universe")])
+
+    def test_multi_suite_names(self):
+        # несколько suite — name--suite__component, порядок suite-мажорный
+        plan = suite_component_plan("ubuntu26", "resolute resolute-updates", "main,universe")
+        self.assertEqual(plan, [
+            ("ubuntu26--resolute__main", "resolute", "main"),
+            ("ubuntu26--resolute__universe", "resolute", "universe"),
+            ("ubuntu26--resolute-updates__main", "resolute-updates", "main"),
+            ("ubuntu26--resolute-updates__universe", "resolute-updates", "universe"),
+        ])
+
+    def test_multi_suite_sanitizes_double_dash(self):
+        # '--' внутри suite схлопывается в имени зеркала, base_app_name продолжает работать
+        plan = suite_component_plan("u", "foo--bar baz", "main")
+        self.assertEqual(plan, [
+            ("u--foo-bar__main", "foo--bar", "main"),
+            ("u--baz__main", "baz", "main"),
+        ])
+        self.assertEqual(base_app_name(plan[0][0]), "u")
+
+    def test_base_app_name_roundtrip_multi_suite(self):
+        for name in ("ubuntu26", "deb12", "my--app"):
+            for mirror_name, _suite, _comp in suite_component_plan(name, "resolute resolute-updates", "main,universe"):
+                self.assertEqual(base_app_name(mirror_name), name)
+
+    def test_safe_name_part_collapses_double_dash(self):
+        self.assertEqual(_safe_name_part("resolute--updates"), "resolute-updates")
+        self.assertEqual(_safe_name_part("a---b"), "a-b")
+        self.assertEqual(_safe_name_part("main.stable-1"), "main.stable-1")
+
+    def test_deb_client_lines(self):
+        lines = deb_client_lines("host", "ubuntu26", "resolute resolute-updates", "main,universe")
+        self.assertEqual(lines, [
+            "deb [trusted=yes] http://host/repo/deb/ubuntu26 resolute main universe",
+            "deb [trusted=yes] http://host/repo/deb/ubuntu26 resolute-updates main universe",
+        ])
+        # без trusted
+        plain = deb_client_lines("host", "u", "resolute", "main", trusted=False)
+        self.assertEqual(plain, ["deb http://host/repo/deb/u resolute main"])
+        # одна suite по умолчанию (пусто -> stable)
+        self.assertEqual(deb_client_lines("h", "u", "", "main"),
+                         ["deb [trusted=yes] http://h/repo/deb/u stable main"])
 
 
 class _FakeStdout:

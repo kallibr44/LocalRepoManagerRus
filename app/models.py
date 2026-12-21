@@ -32,7 +32,8 @@ class Mirror(Base):
     source_url: Mapped[str] = mapped_column(String(500))
     
     # Deb-specific
-    distribution: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)  # jammy, bookworm...
+    distribution: Mapped[Optional[str]] = mapped_column(String(50), nullable=True)  # jammy, bookworm... (первый suite)
+    suites: Mapped[Optional[str]] = mapped_column(String(500), nullable=True)       # несколько suite через пробел: "resolute resolute-updates resolute-security"
     components: Mapped[Optional[str]] = mapped_column(String(200), nullable=True)   # main,universe
     architectures: Mapped[Optional[str]] = mapped_column(String(100), nullable=True)  # amd64,arm64
     

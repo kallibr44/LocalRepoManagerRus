@@ -11,7 +11,7 @@ from sqlalchemy import select, update
 
 from app.database import get_db, AsyncSessionLocal
 from app.config import settings
-from app.guards import shown_package_count, bytes_still_needed, space_block_message
+from app.guards import shown_package_count, bytes_still_needed, space_block_message, mirror_suites
 from app.models import Mirror, SyncLog, SyncStatus
 from app.schemas import SyncRequest, SyncLogOut
 from app.services.deb import deb_service
@@ -234,6 +234,7 @@ async def _run_sync_body(mirror_id: int):
         mirror_type = mirror.type
         source_url = mirror.source_url
         distribution = mirror.distribution
+        suites = mirror.suites
         components = mirror.components
         architectures = mirror.architectures
         local_path = mirror.local_path
@@ -253,21 +254,27 @@ async def _run_sync_body(mirror_id: int):
 
     try:
         if mirror_type == "deb":
-            dist = distribution or "stable"
-            url = source_url.rstrip("/") + f"/dists/{dist}/Release"
-            code, out, err = await deb_service.run_check(
-                ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "20", url]
-            )
-            if out.strip() != "200":
+            ss = mirror_suites(distribution, suites)
+            suites_str = " ".join(ss)
+            comps = components or "main"
+            # каждый suite должен быть доступен upstream: у любого нет Release — sync не запускаем
+            missing = []
+            for suite in ss:
+                check_url = source_url.rstrip("/") + f"/dists/{suite}/Release"
+                code, out, err = await deb_service.run_check(
+                    ["curl", "-sS", "-o", "/dev/null", "-w", "%{http_code}", "--max-time", "20", check_url]
+                )
+                if out.strip() != "200":
+                    missing.append(f"{suite} (http={out.strip() or 'нет'})")
+            if missing:
                 success = False
-                message = f"Release недоступен: {url} http={out.strip() or 'нет'}"
+                message = "Release недоступен: " + ", ".join(missing)
             else:
-                comps = components or "main"
                 # идемпотентная реконсиляция: авто-миграция слитых и устаревших зеркал при обычном sync
                 kok, kmsg = await deb_service.create_mirror(
                     name=mirror_name,
                     url=source_url,
-                    distribution=dist,
+                    suites=suites_str,
                     components=comps,
                     architectures=architectures or "amd64",
                 )
@@ -275,9 +282,9 @@ async def _run_sync_body(mirror_id: int):
                     success = False
                     message = "реконсиляция зеркал: " + (kmsg or "")
                 else:
-                    ok, msg = await deb_service.update_mirror(mirror_name, comps)
+                    ok, msg = await deb_service.update_mirror(mirror_name, suites_str, comps)
                     if ok:
-                        pok, pmsg = await deb_service.publish_mirror(mirror_name, dist, architectures or "amd64", comps)
+                        pok, pmsg = await deb_service.publish_mirror(mirror_name, suites_str, architectures or "amd64", comps)
                         ok = pok
                         msg = (kmsg or "") + "\n" + (msg or "") + "\n" + (pmsg or "")
                     else:
@@ -392,11 +399,12 @@ async def _deb_space_block(mirror_id: int) -> str:
             return ""
         source = mirror.source_url
         distribution = mirror.distribution
+        suites = mirror.suites
         components = mirror.components
         architectures = mirror.architectures
         already = mirror.size_bytes or 0
     try:
-        estimate = await deb_service.estimate(source, distribution, components, architectures)
+        estimate = await deb_service.estimate(source, " ".join(mirror_suites(distribution, suites)), components, architectures)
     except Exception:
         logger.exception("estimate %s", mirror_id)
         return ""

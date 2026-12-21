@@ -14,7 +14,16 @@ from app.database import get_db
 from app.models import Mirror, SyncStatus, SyncLog, SyncLog
 from app.schemas import MirrorCreate, MirrorUpdate, MirrorOut
 from app.config import settings
-from app.guards import apt_line_components, component_mirror_plan, inside, mirror_field_error, name_error, normalize_components
+from app.guards import (
+    deb_client_lines,
+    inside,
+    mirror_field_error,
+    mirror_suites,
+    name_error,
+    normalize_components,
+    parse_suites,
+    suite_component_plan,
+)
 from app.services.deb import deb_service
 from app.services.rpm import rpm_service
 
@@ -82,13 +91,19 @@ async def create_mirror(data: MirrorCreate, db: AsyncSession = Depends(get_db)):
     architectures = data.architectures or ("x86_64" if data.type == "rpm" else "amd64")
     # все компоненты уходят в одно зеркало: main,universe
     components = normalize_components(data.components) or "main"
+    # поле distribution может содержать список suite через пробел/запятую:
+    # "resolute resolute-updates resolute-security" -> suites + первый как distribution
+    suite_list = parse_suites(data.distribution)
+    suites_str = " ".join(suite_list)
+    primary_dist = suite_list[0] if suite_list else (data.distribution or None)
 
     mirror = Mirror(
         name=data.name,
         type=data.type,
         description=data.description,
         source_url=data.source_url,
-        distribution=data.distribution,
+        distribution=primary_dist,
+        suites=(suites_str if len(suite_list) > 1 else None),
         components=components,
         architectures=architectures,
         repoid=data.repoid,
@@ -101,12 +116,12 @@ async def create_mirror(data: MirrorCreate, db: AsyncSession = Depends(get_db)):
     aptly_created = False
     try:
         if data.type == "deb":
-            if not data.distribution:
-                raise HTTPException(status_code=400, detail="Для deb-зеркала нужен distribution")
+            if not suite_list:
+                raise HTTPException(status_code=400, detail="Для deb-зеркала нужен distribution (suite)")
             ok, msg = await deb_service.create_mirror(
                 name=data.name,
                 url=data.source_url,
-                distribution=data.distribution,
+                suites=suites_str,
                 components=components,
                 architectures=architectures,
             )
@@ -120,7 +135,7 @@ async def create_mirror(data: MirrorCreate, db: AsyncSession = Depends(get_db)):
         return mirror
     except Exception:
         if aptly_created:
-            await deb_service.drop_mirror(data.name, data.distribution or "stable", cleanup=False)
+            await deb_service.drop_mirror(data.name, suites_str or "stable", cleanup=False)
         raise
 
 
@@ -133,7 +148,7 @@ async def export_mirrors(db: AsyncSession = Depends(get_db)):
             m.name or "",
             m.type or "",
             m.source_url or "",
-            m.distribution or "",
+            m.suites or m.distribution or "",
             m.components or "",
             m.architectures or "",
             m.schedule or "",
@@ -189,11 +204,18 @@ async def import_mirrors(file: UploadFile = File(...), db: AsyncSession = Depend
                 errors.append(f"строка {lineno}: {exc.detail}")
                 continue
             local_path.mkdir(parents=True, exist_ok=True)
+            # поле distribution — список suite: делим на suites и первый как distribution
+            suite_list = parse_suites(distribution)
+            if typ == "deb" and not suite_list:
+                suite_list = ["stable"]
+            suites_str = " ".join(suite_list)
+            primary_dist = suite_list[0] if suite_list else (distribution or None)
             mirror = Mirror(
                 name=name,
                 type=typ,
                 source_url=url,
-                distribution=distribution,
+                distribution=primary_dist,
+                suites=(suites_str if len(suite_list) > 1 else None),
                 components=components,
                 architectures=architectures,
                 schedule=schedule,
@@ -201,12 +223,12 @@ async def import_mirrors(file: UploadFile = File(...), db: AsyncSession = Depend
                 enabled=True,
             )
             if typ == "deb":
-                ok, msg = await deb_service.create_mirror(name, url, distribution or "stable", components, architectures)
+                ok, msg = await deb_service.create_mirror(name, url, suites_str, components, architectures)
                 if not ok:
                     errors.append(f"строка {lineno}: aptly: {msg[:200]}")
                     continue
                 if "подхвачено" not in (msg or ""):
-                    created_aptly.append((name, distribution or "stable"))
+                    created_aptly.append((name, suites_str))
             db.add(mirror)
             created.append(name)
         await db.commit()
@@ -282,7 +304,7 @@ async def bulk_delete(payload: dict, db: AsyncSession = Depends(get_db)):
         planned.append({
             "id": mirror.id,
             "name": mirror.name,
-            "distribution": mirror.distribution or "stable",
+            "suites": " ".join(mirror_suites(mirror.distribution, mirror.suites)),
             "components": mirror.components or "main",
             "local_path": mirror.local_path,
         })
@@ -297,7 +319,7 @@ async def bulk_delete(payload: dict, db: AsyncSession = Depends(get_db)):
             set_mirror(item["id"])
             note("удаление " + item["name"])
             try:
-                ok, msg = await deb_service.drop_mirror(item["name"], item["distribution"], cleanup=False, components=item["components"])
+                ok, msg = await deb_service.drop_mirror(item["name"], item["suites"], cleanup=False, components=item["components"])
                 if not ok:
                     raise RuntimeError((msg or "aptly не удалил зеркало")[:500])
                 _safe_rmtree(settings.STORAGE_ROOT / "public" / item["name"], settings.STORAGE_ROOT / "public")
@@ -356,7 +378,7 @@ async def mirror_estimate(mirror_id: int, db: AsyncSession = Depends(get_db)):
         return {"packages": None, "bytes": None, "error": ""}
     return await deb_service.estimate(
         mirror.source_url,
-        mirror.distribution,
+        " ".join(mirror_suites(mirror.distribution, mirror.suites)),
         mirror.components,
         mirror.architectures,
     )
@@ -376,16 +398,25 @@ async def update_mirror(
     _check_fields(payload)
     if "components" in payload:
         payload["components"] = normalize_components(payload.get("components")) or "main"
-    if mirror.type == "deb" and any(key in payload for key in ("source_url", "distribution", "components", "architectures")):
+    # поле distribution — список suite через пробел/запятую: делим на suites (полный) и distribution (первый)
+    if "distribution" in payload:
+        suite_list = parse_suites(payload.get("distribution"))
+        if mirror.type == "deb" and not suite_list:
+            raise HTTPException(status_code=400, detail="Для deb-зеркала нужен distribution (suite)")
+        payload["suites"] = " ".join(suite_list) if len(suite_list) > 1 else None
+        payload["distribution"] = suite_list[0] if suite_list else None
+    old_suites = " ".join(mirror_suites(mirror.distribution, mirror.suites))
+    if mirror.type == "deb" and any(key in payload for key in ("source_url", "distribution", "suites", "components", "architectures")):
         if mirror.status in (SyncStatus.RUNNING.value, "queued"):
             raise HTTPException(status_code=409, detail="Нельзя менять настройки DEB во время синхронизации")
+        new_suites = " ".join(mirror_suites(payload.get("distribution"), payload.get("suites"))) if "distribution" in payload else old_suites
         ok, msg = await deb_service.reconfigure(
             name=mirror.name,
             url=payload.get("source_url", mirror.source_url),
-            distribution=payload.get("distribution", mirror.distribution) or "stable",
+            suites=new_suites,
             components=payload.get("components", mirror.components) or "main",
             architectures=payload.get("architectures", mirror.architectures) or "amd64",
-            old_distribution=mirror.distribution or "stable",
+            old_suites=old_suites,
             old_components=mirror.components or "main",
         )
         if not ok:
@@ -429,7 +460,12 @@ async def client_file(mirror_id: int, request: Request, db: AsyncSession = Depen
         )
         filename = f"{mirror.name}.repo"
     else:
-        body = f"deb http://{host}/repo/deb/{mirror.name} {mirror.distribution or 'stable'} {apt_line_components(mirror.components)}\n"
+        lines = deb_client_lines(
+            host, mirror.name,
+            " ".join(mirror_suites(mirror.distribution, mirror.suites)),
+            mirror.components,
+        )
+        body = "\n".join(lines) + "\n"
         filename = f"{mirror.name}.list"
     return PlainTextResponse(body, headers={"Content-Disposition": f'attachment; filename="{filename}"'})
 
@@ -517,8 +553,13 @@ async def mirror_contents(
         raise HTTPException(status_code=404, detail="Зеркало не найдено")
 
     if mirror.type == "deb":
-        # мультимонпонентное зеркало = несколько aptly-зеркал: опрашиваем все и объединяем
-        targets = [mirror_name for mirror_name, _comp in component_mirror_plan(mirror.name, mirror.components)]
+        # мультисютовое зеркало = несколько aptly-зеркал (suite x компонента): опрашиваем все и объединяем
+        targets = [
+            mirror_name
+            for mirror_name, _suite, _comp in suite_component_plan(
+                mirror.name, mirror_suites(mirror.distribution, mirror.suites), mirror.components
+            )
+        ]
         names = []
         error = ""
         for target in targets:
@@ -638,7 +679,7 @@ async def delete_mirror(
         db.expunge_all()
         mirror_id = mirror.id
         mirror_name = mirror.name
-        distribution = mirror.distribution or "stable"
+        suites = " ".join(mirror_suites(mirror.distribution, mirror.suites))
         components = mirror.components or "main"
         local_path = mirror.local_path
 
@@ -647,7 +688,7 @@ async def delete_mirror(
             set_mirror(mirror_id)
             note("удаление файлов")
             try:
-                ok, msg = await deb_service.drop_mirror(mirror_name, distribution, cleanup=False, components=components)
+                ok, msg = await deb_service.drop_mirror(mirror_name, suites, cleanup=False, components=components)
                 if not ok:
                     raise RuntimeError((msg or "aptly не удалил зеркало")[:500])
                 _safe_rmtree(settings.STORAGE_ROOT / "public" / mirror_name, settings.STORAGE_ROOT / "public")

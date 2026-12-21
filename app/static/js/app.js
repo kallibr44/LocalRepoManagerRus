@@ -170,9 +170,15 @@ function aptComponents(value) {
 }
 function copyMirrorLine(btn) {
     const host = location.hostname;
-    const line = btn.dataset.type === 'rpm'
-        ? '[' + btn.dataset.name + ']\nname=' + btn.dataset.name + '\nbaseurl=http://' + host + '/repo/rpm/' + btn.dataset.name + '\ngpgcheck=0\nenabled=1\n'
-        : 'deb http://' + host + '/repo/deb/' + btn.dataset.name + ' ' + btn.dataset.dist + ' ' + aptComponents(btn.dataset.comp);
+    let line;
+    if (btn.dataset.type === 'rpm') {
+        line = '[' + btn.dataset.name + ']\nname=' + btn.dataset.name + '\nbaseurl=http://' + host + '/repo/rpm/' + btn.dataset.name + '\ngpgcheck=0\nenabled=1\n';
+    } else {
+        const comps = aptComponents(btn.dataset.comp);
+        const suites = String(btn.dataset.suites || btn.dataset.dist || 'stable').split(/[\s,]+/).filter(Boolean);
+        // по строке на suite; репа без подписи — trusted=yes
+        line = suites.map(s => 'deb [trusted=yes] http://' + host + '/repo/deb/' + btn.dataset.name + ' ' + s + ' ' + comps).join('\n');
+    }
     navigator.clipboard.writeText(line).then(() => toast('Строка скопирована'));
 }
 function showTab(name) {
@@ -664,7 +670,7 @@ async function editMirror(id) {
     document.getElementById('editId').value = m.id;
     document.getElementById('editName').value = m.name;
     document.getElementById('editUrl').value = m.source_url || '';
-    document.getElementById('editDistribution').value = m.distribution || '';
+    document.getElementById('editDistribution').value = m.suites || m.distribution || '';
     document.getElementById('editComponents').value = m.components || '';
     document.getElementById('editArch').value = m.architectures || '';
     document.getElementById('editRepoid').value = m.repoid || '';
